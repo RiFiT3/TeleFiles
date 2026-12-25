@@ -95,7 +95,7 @@ Measured on the same headless Linux x86_64 host (`4× Intel Xeon @ 2.00 GHz`, `1
 | Metric | TeleFiles (native GUI) | Teldra (`server.js --fake`, Node.js only\*) | Result |
 |---|---:|---:|---:|
 | Startup (window mapped / server ready) | **76.5 ms** warm (248.8 ms cold) | **741.9 ms** | **3.0×–9.7× faster** |
-| Idle RSS | **26.2 MiB** (`26,168 kB`) | **97.7 MiB** (`100,044 kB`) | **3.82× less RAM** |
+| Idle RSS | **25.6 MiB** (`26,168 kB`) | **97.7 MiB** (`100,044 kB`) | **3.82× less RAM** |
 | Idle CPU | **0.00%** | **0.00%** | Equal |
 | 10,000-file index insert | **52.84 ms** | **61.22 ms** | **1.16× faster** |
 | 10,000-file stats scan | **0.349 ms** | **0.994 ms** | **2.85× faster** |
