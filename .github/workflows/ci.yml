@@ -24,7 +24,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libx11-dev libxcb1-dev libfontconfig-dev libfreetype-dev \
-            libdbus-1-dev libxkbcommon-dev pkg-config xvfb
+            libdbus-1-dev libxkbcommon-dev libasound2-dev ffmpeg pkg-config xvfb
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy

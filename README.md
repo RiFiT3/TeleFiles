@@ -25,7 +25,7 @@
 - **Rich thumbnails & previews** straight from the cloud: photos (EXIF & resized), video frames (`ffmpeg`), album covers (ID3v2/FLAC), Office embedded thumbnails, text/subtitle page previews, inline text editor, and lightbox preview.
 - **Folder sync** between your PC and any drive (`Update` or `Mirror`) with a full preview before anything changes.
 - **Cross-drive copy** between Telegram and Google Drive inside the same window.
-- **Lightweight native desktop app:** opens in under 100 ms warm and uses ~26 MiB idle RAM with zero browser engine or Node.js runtime.
+- **Lightweight native desktop app:** opens in under 100 ms warm and uses ~27 MiB idle RAM with zero browser engine or Node.js runtime.
 
 ## If you use rclone to sync Drive
 
@@ -66,26 +66,29 @@ On Linux and desktop systems, the usual advice is to sync Drive with `rclone syn
 
 ## Everything it does
 
-- **System drives (optional `rclone`):** mounts any Telegram drive or Google Drive via an authenticated `127.0.0.1` loopback WebDAV bridge (`fuse3` on Linux, `macFUSE` on macOS, `WinFsp` on Windows), cleans stale `ENOTCONN` mounts, and holds back dirty unfinished uploads safely.
+- **System drives (optional `rclone`):** mounts any Telegram drive or Google Drive via an authenticated `127.0.0.1` loopback WebDAV bridge (`fuse3` on Linux, `macFUSE` on macOS, `WinFsp` on Windows), with a **one-click SHA-256 verified `rclone` downloader**, cross-platform mount/PID checks, Windows free drive-letter selection, stale `ENOTCONN` cleanup, dirty-upload protection, and clear mount failure logs.
 - **Telegram (TeleDrive format):** QR code, phone + SMS/app code, and 2FA login via native MTProto (`grammers`), real subfolders, files over 2 GB split into 512 MB parts, Favorites, 30-day Recycle Bin, multiple drives, and FloodWait token-bucket throttling.
 - **TeleDrive-compatible encryption:** `TDE1` 1 MiB AES-256-GCM chunks, `tde1:`/`tdk1:` captions, `TDKB` v1/v2 PBKDF2-310k `.keybackup` export/import, optional per-drive keys, key rotation (keeping retired keys readable), 24-character Crockford Base32 recovery codes, P-256 ECDH device-to-device key transfer, and resumable batch encryption (`cifra-tarefas.json`).
-- **Real-time Google Drive:** OAuth2 PKCE login or `rclone.conf` import, incremental `changes.list` delta sync, 8 MiB resumable uploads, HTTP `Range` downloads, Google Docs/Sheets/Slides export & shortcuts, and automatic `thumbnailLink` + video duration/resolution metadata.
+- **Real-time Google Drive:** automatic **OAuth2 PKCE loopback sign-in** (`127.0.0.1:<port>/oauth/callback` with CSRF check + manual code fallback) or `rclone.conf` import, incremental `changes.list` delta sync, 8 MiB resumable uploads, HTTP `Range` downloads, Google Docs/Sheets/Slides export & shortcuts, and automatic `thumbnailLink` + video duration/resolution metadata.
 - **Native file browser panel:** Details (with mini thumbnails), Thumbnails, and Icons views; photo thumbnails (EXIF + resized), video frame thumbnails with play overlay and duration badge, embedded MP3/FLAC album covers, Office embedded thumbnails, and text/subtitle mini-page previews.
-- **Lightbox viewer, editor & VLC handoff:** Prev/Next full-size photo/video preview, inline text/code/subtitle editor with Save Back, `.docx`/`.xlsx`/`.pptx` plain-text reader, `.srt`/`.vtt`/`.ass`/`.sub`/`.sbv` WebVTT subtitle viewer (UTF-8/UTF-16/Win-1252), and one-click external **VLC** launch.
+- **Built-in video & audio player + editor:** streams local, offline, or cloud files directly inside the window (`ffmpeg` + native `cpal` audio) with Play/Pause, seek bar, `-10s`/`+10s`, speed (`0.75×`–`2×`), mute/volume, live synchronized `.srt`/`.vtt`/`.ass`/`.sub`/`.sbv` subtitles (UTF-8/UTF-16/Win-1252), album art, **Convert to MP4** (hardware H.264 auto-detect + `libx264` fallback), inline text editor with Save Back, `.docx`/`.xlsx`/`.pptx` reader, and direct **VLC** loopback streaming.
+- **Chromecast & DLNA/UPnP TV casting:** pure-Rust mDNS (`_googlecast._tcp.local`), CastV2 protobuf over TLS, SSDP discovery, and UPnP SOAP `AVTransport`/`RenderingControl` backed by a scoped random-token LAN HTTP `Range` + WebVTT CORS server with Play/Pause/Seek/Volume/Mute/CC controls.
 - **Drag and drop & cross-drive copy:** drag files straight into the window to upload, or copy files directly between Telegram drives and Google Drive.
 - **8 languages:** English, European and Brazilian Portuguese, Spanish, Italian, Indonesian, Russian, and Simplified Chinese.
 - **Folder sync, offline files & transfer history:** `Update` (never delete) and `Mirror` modes with preview, pinned offline copies that survive read-cache cleanups (`offline.json`), live progress bars, cancel/retry, and restart-safe history (`historico-transferencias.json`).
-- **Telegram proxy:** import `tg://proxy`, `tg://socks`, or `https://t.me/...` links (rejects fake-TLS `ee...` secrets). SOCKS5 dials natively; HTTP/MTProto links are parsed and validated.
+- **Telegram proxy (SOCKS5, HTTP & MTProto):** import `tg://proxy`, `tg://socks`, or `https://t.me/...` links. SOCKS5, HTTP CONNECT, and MTProto (16-byte standard and `0xdd` 17-byte padded) all connect natively via an authenticated loopback bridge, with a credential-free live **Test** probe showing status and latency. Fake-TLS `ee...` secrets are explicitly rejected.
 - **Non-destructive Teldra migration:** reads existing Teldra data read-only, backs up existing TeleFiles files under `backups/pre-migration-<ts>/`, skips collisions, and supports rollback.
 
 ## Screenshots
 
 | | |
 |---|---|
+| ![Embedded Video Player](docs/screenshots/11-video-player.png)<br><sub>Built-in video player with synced subtitles, speed, Cast &amp; MP4 convert</sub> | ![Cast to TV](docs/screenshots/12-cast-modal.png)<br><sub>Pure-Rust Chromecast (mDNS/CastV2) &amp; DLNA/UPnP discovery</sub> |
+| ![Proxy Probe](docs/screenshots/13-settings-proxy.png)<br><sub>HTTP CONNECT, MTProto (dd) &amp; SOCKS5 proxies with live latency test</sub> | ![Mounts Diagnostics](docs/screenshots/14-settings-mounts.png)<br><sub>SHA-256 rclone downloader, driver checks &amp; orphan mount cleanup</sub> |
 | ![Thumbnails Grid](docs/screenshots/01-thumbnails-light.png)<br><sub>Photos, video frames, album covers, Office &amp; text previews</sub> | ![Details View](docs/screenshots/02-details-light.png)<br><sub>Details view with mini thumbnails, lock badges &amp; inspector</sub> |
-| ![Lightbox Preview](docs/screenshots/03-media-preview.png)<br><sub>Full-size preview lightbox with Prev/Next &amp; quick actions</sub> | ![Dark Theme](docs/screenshots/04-browser-dark.png)<br><sub>Cohesive dark mode with live preview grid</sub> |
+| ![Lightbox Preview](docs/screenshots/03-media-preview.png)<br><sub>Built-in preview lightbox with Prev/Next &amp; quick actions</sub> | ![Dark Theme](docs/screenshots/04-browser-dark.png)<br><sub>Cohesive dark mode with live preview grid</sub> |
 | ![Transfers](docs/screenshots/05-transfers-history.png)<br><sub>Transfer queue, live progress bars &amp; history</sub> | ![Folder Sync](docs/screenshots/06-folder-sync.png)<br><sub>Folder sync (Update/Mirror) with preview before upload</sub> |
-| ![Encryption](docs/screenshots/07-encryption.png)<br><sub>Shared key, per-drive key, batch encrypt &amp; P-256 transfer</sub> | ![Accounts](docs/screenshots/08-settings-accounts.png)<br><sub>Telegram MTProto (QR/phone/2FA) &amp; Google Drive setup</sub> |
+| ![Encryption](docs/screenshots/07-encryption.png)<br><sub>Shared key, per-drive key, batch encrypt &amp; P-256 transfer</sub> | ![Accounts](docs/screenshots/15-settings-accounts.png)<br><sub>Telegram MTProto (QR/phone/2FA) &amp; Google Drive loopback OAuth</sub> |
 | ![Cache Controls](docs/screenshots/09-settings-cache.png)<br><sub>Separate read cache, protected uploads, thumbnails &amp; offline</sub> | ![About & Diagnostics](docs/screenshots/10-settings-about.png)<br><sub>Tool diagnostics, secret backend &amp; backup caveats</sub> |
 
 ## TeleFiles vs Original Teldra
@@ -117,12 +120,11 @@ TeleFiles makes Telegram look like a drive, but behind the drive there is no dis
 - **Speed is bounded by Telegram** (typically a few MB/s depending on account tier and usage) and editing a file re-uploads it.
 - **Avoid live workloads on mounts:** databases, VM disks, active Git repositories, and AI model folders (Ollama / LM Studio).
 
-**Current scope & optional tools.**
-- System-drive mounting requires user-installed `rclone` plus `fuse3` (Linux), `macFUSE` (macOS), or `WinFsp` (Windows).
-- Video frame thumbnails require `ffmpeg` (`ffprobe` optional for stream probing); video/audio playback hands off to external `vlc` or your OS default player.
-- Chromecast/DLNA TV casting and embedded video playback are not included in this desktop build.
-- Telegram proxy **SOCKS5** connects directly; HTTP and MTProto proxy links are parsed and validated (fake-TLS `ee...` rejected) but not yet dialed natively.
-- Google OAuth currently uses the paste-code flow (`urn:ietf:wg:oauth:2.0:oob`) or `rclone.conf` import; a local `127.0.0.1` callback listener is planned.
+**Optional tools & signing.**
+- System-drive mounting uses `rclone` (one-click SHA-256 download available in **Settings → Mounts**) plus your OS mount driver (`fuse3` on Linux, `macFUSE` on macOS, `WinFsp` on Windows).
+- Built-in video/audio playback, video frame thumbnails, and MP4 conversion use optional user-installed `ffmpeg` (`ffprobe` recommended). External `vlc` is optional.
+- Fake-TLS MTProto proxy secrets (starting with `ee`) are rejected with a clear message.
+- macOS releases are ad-hoc signed and Windows installers are unsigned unless repository code-signing secrets (`APPLE_SIGNING_IDENTITY`, `APPLE_ID`/`APPLE_APP_PASSWORD`/`APPLE_TEAM_ID`, `WINDOWS_CERT_PFX_BASE64`/`WINDOWS_CERT_PASSWORD`) are configured.
 
 ## Install
 
@@ -130,13 +132,18 @@ Download packages from **[Releases](https://github.com/RiFiT3/TeleFiles/releases
 
 - **Linux (Debian / Ubuntu):**
   ```bash
-  sudo apt install ./telefiles_0.1.0_amd64.deb
+  sudo apt install ./telefiles_0.2.0_amd64.deb
   ```
-- **Linux (AppImage):** download `TeleFiles-0.1.0-x86_64.AppImage`, make it executable (`chmod +x`), and run it.
-- **macOS:** open `TeleFiles-0.1.0-macos-*.dmg` and drag **TeleFiles** into Applications (unsigned build — right-click → Open on first launch if Gatekeeper prompts).
-- **Windows 10/11 (x64):** run `TeleFiles-Setup-0.1.0.exe` or unzip the portable `.zip` (unsigned build — click *More info → Run anyway* if SmartScreen prompts).
+- **Linux (Fedora / RHEL / openSUSE):**
+  ```bash
+  sudo dnf install ./telefiles-0.2.0-1.x86_64.rpm
+  ```
+- **Linux (AppImage):** download `TeleFiles-0.2.0-x86_64.AppImage`, make it executable (`chmod +x`), and run it.
+- **Linux (Portable tarball):** extract `TeleFiles-0.2.0-linux-x86_64.tar.gz` and run `./telefiles`.
+- **macOS (Apple Silicon & Intel):** open `TeleFiles-0.2.0-macos-arm64.dmg` (M1–M4) or `TeleFiles-0.2.0-macos-x86_64.dmg` (Intel) and drag **TeleFiles** into Applications (ad-hoc signed by default — right-click → Open on first launch if Gatekeeper prompts).
+- **Windows 10/11 (x64):** run `TeleFiles-Setup-0.2.0.exe` or unzip `TeleFiles-0.2.0-windows-x64-portable.zip` (unsigned by default — click *More info → Run anyway* if SmartScreen prompts).
 
-Optional recommended tools for mounting and media: `rclone`, `fuse3` / `macFUSE` / `WinFsp`, `ffmpeg`, and `vlc`.
+Optional recommended tools: `rclone` (or click **Download rclone** inside the app), `fuse3` / `macFUSE` / `WinFsp`, `ffmpeg`, and `vlc`.
 
 ### Build from source
 
@@ -149,19 +156,21 @@ cargo build --release --bin telefiles
 ./target/release/telefiles
 ```
 
+On Linux, install build dependencies first (`libx11-dev libxcb1-dev libfontconfig-dev libfreetype-dev libdbus-1-dev libxkbcommon-dev libasound2-dev pkg-config`).
+
 Local packaging scripts:
 - Linux `.deb`: `./packaging/linux/build-deb.sh`
 - Linux `.AppImage`: `./packaging/linux/build-appimage.sh`
 - macOS bundle metadata: [packaging/macos/Info.plist](packaging/macos/Info.plist)
 - Windows installer: [packaging/windows/telefiles.iss](packaging/windows/telefiles.iss)
-- Automated multi-OS releases: [.github/workflows/release.yml](.github/workflows/release.yml)
+- Automated multi-OS releases (`.deb`, `.rpm`, `.AppImage`, `.tar.gz`, macOS `arm64`/`x86_64` `.dmg`/`.app.zip`, Windows `.exe`/`.zip`): [.github/workflows/release.yml](.github/workflows/release.yml)
 
 ## First run: your own credentials
 
 TeleFiles **ships with nobody's credentials**:
 
 - **Telegram:** create your own `api_id` and `api_hash` at [my.telegram.org](https://my.telegram.org). Enter them in **Settings → Accounts**, click **Connect**, and log in with a **QR code** or your **phone number (+ 2FA)**.
-- **Google Drive:** create a Desktop OAuth Client ID and Secret in Google Cloud Console (enable **Google Drive API**), save them under **Settings → Accounts → Google Drive**, and authorize — or click **Import rclone.conf…**.
+- **Google Drive:** create a Desktop OAuth Client ID and Secret in Google Cloud Console (enable **Google Drive API**), save them under **Settings → Accounts → Google Drive**, and click **Start OAuth Login** (opens your browser and completes automatically via `127.0.0.1` loopback, with a manual code fallback) — or click **Import rclone.conf…**.
 
 Data (session, encrypted index, thumbnails, offline copies, keys, settings) lives in `~/.local/share/telefiles` on Linux, `~/Library/Application Support/telefiles` on macOS, and `%LOCALAPPDATA%\TeleFiles` on Windows. Credentials use your OS keyring with a `0600` local fallback when no keyring daemon is available.
 

@@ -34,11 +34,15 @@ use telefiles_core::transfers::{
     ConflictStrategy, TransferDirection, TransferItem, TransferState, unique_copy_name,
 };
 use telefiles_platform::{
-    cleanup_orphan_mounts, detect_capabilities, find_rclone, free_unix_mount_dir,
-    mount_driver_status, open_in_vlc, open_url, set_autostart_enabled, spawn_rclone_mount,
+    cleanup_orphan_mounts, convert_to_mp4, default_converted_dir, detect_capabilities_in,
+    discover_cast_devices, download_official_rclone, evaluate_cast_compat, find_rclone_in,
+    free_unix_mount_dir, free_windows_drive_letter, local_ip_for, mount_driver_help_url,
+    mount_driver_status, open_in_vlc, open_in_vlc_url, open_url, probe_media,
+    set_autostart_enabled, spawn_rclone_mount, start_cast_session,
 };
 use telefiles_providers::{
-    PkceChallenge, StorageProvider, TelegramDriveProvider, rclone_reveal_token,
+    StorageProvider, StreamServer, StreamSource, TelegramDriveProvider, probe_proxy,
+    rclone_reveal_token,
 };
 use tokio::sync::watch;
 
@@ -96,15 +100,20 @@ fn main() -> iced::Result {
             let init_task = Task::perform(
                 {
                     let data_dir = st.paths.data_dir.clone();
+                    let dd_caps = data_dir.clone();
                     let vlc = st.config.external_vlc_path.clone();
                     async move {
-                        let caps = tokio::task::spawn_blocking(move || detect_capabilities(&vlc))
-                            .await
-                            .unwrap_or(telefiles_platform::MediaCapabilities {
+                        let caps = tokio::task::spawn_blocking(move || {
+                            detect_capabilities_in(&vlc, Some(&dd_caps))
+                        })
+                        .await
+                        .unwrap_or(
+                            telefiles_platform::MediaCapabilities {
                                 ffmpeg: None,
                                 ffprobe: None,
                                 vlc: None,
-                            });
+                            },
+                        );
                         let _ =
                             tokio::task::spawn_blocking(move || cleanup_orphan_mounts(&data_dir))
                                 .await;
@@ -142,15 +151,14 @@ fn theme_of(state: &TeleFilesState) -> Theme {
 }
 
 fn subscription(state: &TeleFilesState) -> Subscription<Message> {
-    let events = iced::event::listen().map(Message::WindowEvent);
-    if state.active_transfer_count() > 0 {
-        Subscription::batch([
-            events,
-            iced::time::every(Duration::from_millis(300)).map(|_| Message::PeriodicTick),
-        ])
-    } else {
-        events
+    let mut subs = vec![iced::event::listen().map(Message::WindowEvent)];
+    if state.active_transfer_count() > 0 || state.is_converting() || state.cast_session.is_some() {
+        subs.push(iced::time::every(Duration::from_millis(300)).map(|_| Message::PeriodicTick));
     }
+    if state.player.is_some() {
+        subs.push(iced::time::every(Duration::from_millis(42)).map(|_| Message::PlayerTick));
+    }
+    Subscription::batch(subs)
 }
 
 fn active_provider(state: &TeleFilesState, drive_id: &str) -> Option<Arc<dyn StorageProvider>> {
@@ -402,13 +410,153 @@ fn load_inspector_snippet(state: &TeleFilesState, node: &IndexNode) -> Task<Mess
     )
 }
 
+fn find_sidecar_subtitle(state: &TeleFilesState, node: &IndexNode) -> Option<(IndexNode, PathBuf)> {
+    let stem = node
+        .name
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(&node.name)
+        .to_ascii_lowercase();
+    let dir = parent_of(&node.path);
+    let idx = state.indices.get(&node.drive_id)?;
+    for cand in idx.list(&dir) {
+        if cand.kind != NodeKind::File || !is_subtitle_file(&cand.name) {
+            continue;
+        }
+        let cstem = cand
+            .name
+            .rsplit_once('.')
+            .map(|(s, _)| s)
+            .unwrap_or(&cand.name)
+            .to_ascii_lowercase();
+        if (cstem == stem || cstem.starts_with(&format!("{stem}.")))
+            && let Some(lp) = state.offline.valid_local_copy(
+                &state.paths.offline_dir,
+                &cand.drive_id,
+                &cand.path,
+                &cand.etag(),
+                cand.size,
+            )
+        {
+            return Some((cand.clone(), lp));
+        }
+    }
+    None
+}
+
 fn open_media_preview(state: &mut TeleFilesState, node: IndexNode) -> Task<Message> {
     use telefiles_platform::{
-        ext_of, extract_office_text, is_office_zip, is_text_previewable, load_text_preview,
+        ext_of, extract_office_text, is_audio_file, is_office_zip, is_text_previewable,
+        is_video_file, load_text_preview,
     };
+    state.stop_player();
     let editable = is_text_previewable(&node.name);
     let office = is_office_zip(&node.name);
+    let is_video = is_video_file(&node.name);
+    let is_audio = is_audio_file(&node.name);
     let thumb_task = schedule_visible_thumbnails(state);
+
+    if (is_video || is_audio) && state.capabilities.ffmpeg.is_some() {
+        let path = node.path.clone();
+        let local_copy = state.offline.valid_local_copy(
+            &state.paths.offline_dir,
+            &node.drive_id,
+            &node.path,
+            &node.etag(),
+            node.size,
+        );
+        let sidecar = find_sidecar_subtitle(state, &node);
+        let existing_loopback = state.loopback_stream.clone();
+        let provider = active_provider(state, &node.drive_id);
+
+        state.modal = ModalState::MediaPreview {
+            node: node.clone(),
+            text_content: None,
+            editable: false,
+            dirty: false,
+            loading: true,
+            error: None,
+        };
+        let stream_task = Task::perform(
+            async move {
+                let (sub_cues, sub_label) = match sidecar {
+                    Some((snode, spath)) => {
+                        let bytes = tokio::fs::read(&spath).await.ok();
+                        let cues = bytes
+                            .and_then(|b| parse_subtitles(&b, &snode.name, 0).ok())
+                            .unwrap_or_default();
+                        (cues, snode.name)
+                    }
+                    None => (Vec::new(), String::new()),
+                };
+
+                if let Some(lp) = local_copy {
+                    let compat_hint = if is_video {
+                        let fname = node.name.clone();
+                        let fsize = node.size;
+                        let lp_p = lp.clone();
+                        tokio::task::spawn_blocking(move || {
+                            probe_media(&lp_p)
+                                .ok()
+                                .map(|pr| evaluate_cast_compat(&pr, &fname, fsize))
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    } else {
+                        None
+                    };
+                    return Ok(crate::messages::PlayerStreamInfo {
+                        source: lp.to_string_lossy().into_owned(),
+                        stream_token: None,
+                        loopback: existing_loopback,
+                        is_audio,
+                        sub_cues,
+                        sub_label,
+                        compat_hint,
+                    });
+                }
+
+                let Some(prov) = provider else {
+                    return Err("Download the file, mark it Offline, or connect this drive to stream inside TeleFiles.".into());
+                };
+                if prov.status().state != telefiles_providers::ProviderState::Connected {
+                    return Err(
+                        "Connect this drive (or mark Offline) to stream inside TeleFiles.".into(),
+                    );
+                }
+                let srv = match existing_loopback {
+                    Some(s) => s,
+                    None => Arc::new(
+                        StreamServer::start_loopback()
+                            .await
+                            .map_err(|e| e.to_string())?,
+                    ),
+                };
+                let (tok, url, _) = srv.register(
+                    StreamSource::ProviderRange {
+                        provider: prov,
+                        node,
+                    },
+                    None,
+                );
+                Ok(crate::messages::PlayerStreamInfo {
+                    source: url,
+                    stream_token: Some(tok),
+                    loopback: Some(srv),
+                    is_audio,
+                    sub_cues,
+                    sub_label,
+                    compat_hint: None,
+                })
+            },
+            move |result| Message::PlayerStreamReady {
+                path: path.clone(),
+                result,
+            },
+        );
+        return Task::batch([thumb_task, stream_task]);
+    }
 
     if !editable && !office {
         state.modal = ModalState::MediaPreview {
@@ -496,6 +644,14 @@ fn open_media_preview(state: &mut TeleFilesState, node: IndexNode) -> Task<Messa
 fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
     match message {
         Message::WindowEvent(ev) => {
+            if let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                ..
+            }) = ev
+                && !matches!(state.modal, ModalState::None)
+            {
+                return update(state, Message::ModalClose);
+            }
             if let iced::Event::Window(we) = ev {
                 match we {
                     iced::window::Event::FileHovered(_) => state.dragging_files = true,
@@ -505,7 +661,16 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
                         return update(state, Message::FilesDropped(vec![path]));
                     }
                     iced::window::Event::CloseRequested => {
-                        // Gracefully unmount child rclone processes and stop Telegram sender.
+                        // Gracefully stop player, cast, conversions, OAuth listener, mounts, and Telegram.
+                        state.stop_player();
+                        state.stop_cast();
+                        if let Some(cancel) = state.convert_cancel.take() {
+                            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        if let Some(tx) = state.gd_oauth_cancel.take() {
+                            let _ = tx.send(true);
+                        }
+                        state.loopback_stream = None;
                         let keys: Vec<String> = state.active_mounts.keys().cloned().collect();
                         for k in keys {
                             if let Some(m) = state.active_mounts.remove(&k) {
@@ -543,11 +708,14 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
                     }
                 }
             }
+            if let Some(ref sess) = state.cast_session {
+                state.cast_status = Some(sess.snapshot());
+            }
             Task::none()
         }
         Message::CapabilitiesLoaded(caps) => {
             state.capabilities = caps;
-            state.rclone_found = find_rclone();
+            state.rclone_found = find_rclone_in(Some(&state.paths.data_dir));
             state.mount_driver_error = mount_driver_status().err();
             state.pending_rclone = list_pending_rclone_uploads(&state.paths.data_dir);
             schedule_visible_thumbnails(state)
@@ -646,7 +814,7 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
             state.active_section = sec;
             if sec == ActiveSection::Settings {
                 state.cache_stats = cache_stats(&state.paths.data_dir, &state.config.cache);
-                state.rclone_found = find_rclone();
+                state.rclone_found = find_rclone_in(Some(&state.paths.data_dir));
                 state.mount_driver_error = mount_driver_status().err();
                 return Task::none();
             }
@@ -1401,6 +1569,7 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::ModalClose => {
+            state.stop_player();
             state.modal = ModalState::None;
             Task::none()
         }
@@ -1698,9 +1867,40 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
                 if let Err(e) = open_in_vlc(&local, &state.config.external_vlc_path) {
                     state.set_error(e.to_string());
                 }
-            } else {
-                state.set_error("Download the file or mark it Offline first (or mount the drive via rclone) to open in VLC.");
+                return Task::none();
             }
+            if let Some(prov) = active_provider(state, &node.drive_id)
+                && prov.status().state == telefiles_providers::ProviderState::Connected
+            {
+                let existing = state.loopback_stream.clone();
+                let node_c = node.clone();
+                let custom_vlc = state.config.external_vlc_path.clone();
+                return Task::perform(
+                    async move {
+                        let srv = match existing {
+                            Some(s) => s,
+                            None => Arc::new(
+                                StreamServer::start_loopback()
+                                    .await
+                                    .map_err(|e| e.to_string())?,
+                            ),
+                        };
+                        let (_tok, url, _) = srv.register(
+                            StreamSource::ProviderRange {
+                                provider: prov,
+                                node: node_c,
+                            },
+                            None,
+                        );
+                        open_in_vlc_url(&url, &custom_vlc).map_err(|e| e.to_string())?;
+                        Ok((srv, url))
+                    },
+                    Message::VlcStreamReady,
+                );
+            }
+            state.set_error(
+                "Download the file, mark it Offline, or connect this drive to stream in VLC.",
+            );
             Task::none()
         }
 
@@ -2253,7 +2453,10 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
         }
         Message::SaveGeneralSettings => {
             state.save_config();
-            state.capabilities = detect_capabilities(&state.config.external_vlc_path);
+            state.capabilities = detect_capabilities_in(
+                &state.config.external_vlc_path,
+                Some(&state.paths.data_dir),
+            );
             state.set_info("General settings saved.");
             Task::none()
         }
@@ -2562,17 +2765,61 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::GdStartOAuth => {
-            let pkce = PkceChallenge::generate();
-            let redirect = "urn:ietf:wg:oauth:2.0:oob".to_string();
-            match state.gdrive.build_oauth_url(&redirect, &pkce) {
-                Ok(url) => {
-                    state.gd_oauth_url = Some(url.clone());
-                    state.gd_pending_pkce = Some((pkce, redirect));
-                    let _ = open_url(&url);
-                    state.set_info("Authorize in browser and paste the returned code below.");
-                }
-                Err(e) => state.set_error(e.to_string()),
+            if let Some(old_tx) = state.gd_oauth_cancel.take() {
+                let _ = old_tx.send(true);
             }
+            let gd = state.gdrive.clone();
+            Task::perform(
+                async move {
+                    let (url, redirect, pkce, listener) =
+                        gd.bind_oauth_loopback().await.map_err(|e| e.to_string())?;
+                    Ok(crate::messages::OAuthLoopbackInfo::new(
+                        url, redirect, pkce, listener,
+                    ))
+                },
+                Message::GdLoopbackStarted,
+            )
+        }
+        Message::GdLoopbackStarted(res) => match res {
+            Ok(info) => {
+                let url = info.auth_url.clone();
+                let redirect = info.redirect_uri.clone();
+                let pkce = info.pkce.clone();
+                let Some(listener) = info.take_listener() else {
+                    state.set_error("Failed to claim OAuth loopback listener.");
+                    return Task::none();
+                };
+                let (tx, rx) = watch::channel(false);
+                state.gd_oauth_cancel = Some(tx);
+                state.gd_oauth_url = Some(url.clone());
+                state.gd_pending_pkce = Some((pkce.clone(), redirect.clone()));
+                let _ = open_url(&url);
+                state.set_info(
+                    "Browser opened for Google sign-in. TeleFiles will finish automatically once you authorize.",
+                );
+                let gd = state.gdrive.clone();
+                Task::perform(
+                    async move {
+                        gd.complete_oauth_loopback(listener, &redirect, &pkce, rx)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::GdOAuthFinished,
+                )
+            }
+            Err(e) => {
+                state.set_error(e);
+                Task::none()
+            }
+        },
+        Message::GdCancelOAuth => {
+            if let Some(tx) = state.gd_oauth_cancel.take() {
+                let _ = tx.send(true);
+            }
+            state.gd_oauth_url = None;
+            state.gd_oauth_code_input.clear();
+            state.gd_pending_pkce = None;
+            state.set_info("Google OAuth sign-in cancelled.");
             Task::none()
         }
         Message::GdOAuthCodeChanged(v) => {
@@ -2596,6 +2843,9 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
             )
         }
         Message::GdOAuthFinished(res) => {
+            if let Some(tx) = state.gd_oauth_cancel.take() {
+                let _ = tx.send(true);
+            }
             match res {
                 Ok(()) => {
                     state.gd_oauth_url = None;
@@ -2604,7 +2854,11 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
                     state.rebuild_drive_entries();
                     state.set_info("Google Drive connected!");
                 }
-                Err(e) => state.set_error(e),
+                Err(e) => {
+                    if e != "Operation cancelled" {
+                        state.set_error(e);
+                    }
+                }
             }
             Task::none()
         }
@@ -2682,8 +2936,10 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
                 state.set_error(e);
                 return Task::none();
             }
-            if find_rclone().is_none() {
-                state.set_error("rclone is not installed. Install rclone (e.g. `sudo apt install rclone fuse3`, `brew install rclone`, or place rclone.exe in vendor/).");
+            if find_rclone_in(Some(&state.paths.data_dir)).is_none() {
+                state.set_error(
+                    "rclone is not installed. Click 'Download rclone' in Settings -> Mounts.",
+                );
                 return Task::none();
             }
             let Some(provider) = active_provider(state, &did) else {
@@ -2702,10 +2958,18 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
                 .cloned()
                 .unwrap_or_else(|| "auto".into());
             let mount_point = if draft.trim().is_empty() || draft.trim() == "auto" {
-                let home = directories::BaseDirs::new()
-                    .map(|b| b.home_dir().to_path_buf())
-                    .unwrap_or_else(|| PathBuf::from("."));
-                free_unix_mount_dir(&label, &home).display().to_string()
+                #[cfg(target_os = "windows")]
+                {
+                    free_windows_drive_letter().unwrap_or_else(|| "T:".into())
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = free_windows_drive_letter();
+                    let home = directories::BaseDirs::new()
+                        .map(|b| b.home_dir().to_path_buf())
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    free_unix_mount_dir(&label, &home).display().to_string()
+                }
             } else {
                 draft
             };
@@ -2991,6 +3255,496 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
             state.config.normalize();
             state.save_config();
             state.set_info("Saved rate limits and background polling settings.");
+            Task::none()
+        }
+
+        // ---------------- Embedded Native Player ----------------
+        Message::PlayerStreamReady { path, result } => {
+            let matches_modal =
+                matches!(&state.modal, ModalState::MediaPreview { node, .. } if node.path == path);
+            if !matches_modal {
+                return Task::none();
+            }
+            if let ModalState::MediaPreview { loading, error, .. } = &mut state.modal {
+                *loading = false;
+                if let Err(ref e) = result {
+                    *error = Some(e.clone());
+                }
+            }
+            match result {
+                Ok(info) => {
+                    if let Some(srv) = info.loopback {
+                        state.loopback_stream = Some(srv);
+                    }
+                    state.player_stream_token = info.stream_token;
+                    state.player_sub_cues = info.sub_cues;
+                    state.player_sub_label = info.sub_label;
+                    state.media_compat_hint = info.compat_hint.map(|r| (path.clone(), r));
+                    let known_dur = match &state.modal {
+                        ModalState::MediaPreview { node, .. } => node.duration_ms,
+                        _ => None,
+                    };
+                    match telefiles_platform::EmbeddedPlayer::start(
+                        info.source,
+                        info.is_audio,
+                        0,
+                        state.player_speed,
+                        known_dur,
+                        state.player_volume_pct,
+                        state.player_muted,
+                    ) {
+                        Ok(player) => {
+                            state.player = Some(player);
+                        }
+                        Err(e) => {
+                            if let ModalState::MediaPreview { error, .. } = &mut state.modal {
+                                *error = Some(e.to_string());
+                            }
+                        }
+                    }
+                }
+                Err(e) => state.set_error(e),
+            }
+            Task::none()
+        }
+        Message::PlayerTick => {
+            if let Some(ref player) = state.player {
+                if let Some(frame) = player.shared.latest_frame() {
+                    state.player_frame = Some(iced::widget::image::Handle::from_rgba(
+                        frame.width,
+                        frame.height,
+                        frame.rgba,
+                    ));
+                }
+                if let Some(err) = player.shared.take_error() {
+                    state.set_error(err);
+                }
+            }
+            Task::none()
+        }
+        Message::PlayerTogglePause => {
+            if let Some(old) = state.player.take() {
+                if old.shared.is_ended() {
+                    let src = old.source.clone();
+                    let audio = old.is_audio_only;
+                    let spd = old.speed;
+                    let dur = old.shared.dur_ms();
+                    old.stop();
+                    if let Ok(p) = telefiles_platform::EmbeddedPlayer::start(
+                        src,
+                        audio,
+                        0,
+                        spd,
+                        (dur > 0).then_some(dur),
+                        state.player_volume_pct,
+                        state.player_muted,
+                    ) {
+                        state.player = Some(p);
+                    }
+                } else {
+                    old.toggle_pause();
+                    state.player = Some(old);
+                }
+            }
+            Task::none()
+        }
+        Message::PlayerSeek(target_ms) => {
+            if let Some(old) = state.player.take() {
+                let src = old.source.clone();
+                let audio = old.is_audio_only;
+                let spd = old.speed;
+                let dur = old.shared.dur_ms();
+                let was_paused = old.shared.is_paused();
+                old.stop();
+                if let Ok(p) = telefiles_platform::EmbeddedPlayer::start(
+                    src,
+                    audio,
+                    target_ms.max(0.0) as u64,
+                    spd,
+                    (dur > 0).then_some(dur),
+                    state.player_volume_pct,
+                    state.player_muted,
+                ) {
+                    p.set_paused(was_paused);
+                    state.player = Some(p);
+                }
+            }
+            Task::none()
+        }
+        Message::PlayerJumpSecs(delta) => {
+            let cur = state
+                .player
+                .as_ref()
+                .map(|p| p.shared.pos_ms() as i64)
+                .unwrap_or(0);
+            let dur = state
+                .player
+                .as_ref()
+                .map(|p| p.shared.dur_ms() as i64)
+                .unwrap_or(i64::MAX);
+            let next = (cur + delta * 1000).clamp(0, dur.max(0)) as f64;
+            update(state, Message::PlayerSeek(next))
+        }
+        Message::PlayerVolumeChanged(val) => {
+            let pct = val.clamp(0.0, 100.0).round() as u32;
+            state.player_volume_pct = pct;
+            if let Some(ref p) = state.player {
+                p.set_volume_pct(pct);
+            }
+            Task::none()
+        }
+        Message::PlayerToggleMute => {
+            state.player_muted = !state.player_muted;
+            if let Some(ref p) = state.player {
+                p.set_muted(state.player_muted);
+            }
+            Task::none()
+        }
+        Message::PlayerSpeedChanged(speed) => {
+            state.player_speed = speed;
+            if let Some(old) = state.player.take() {
+                let src = old.source.clone();
+                let audio = old.is_audio_only;
+                let pos = old.shared.pos_ms();
+                let dur = old.shared.dur_ms();
+                let was_paused = old.shared.is_paused();
+                old.stop();
+                if let Ok(p) = telefiles_platform::EmbeddedPlayer::start(
+                    src,
+                    audio,
+                    pos,
+                    speed,
+                    (dur > 0).then_some(dur),
+                    state.player_volume_pct,
+                    state.player_muted,
+                ) {
+                    p.set_paused(was_paused);
+                    state.player = Some(p);
+                }
+            }
+            Task::none()
+        }
+        Message::PlayerToggleSubtitles => {
+            state.player_sub_enabled = !state.player_sub_enabled;
+            Task::none()
+        }
+        Message::VlcStreamReady(res) => {
+            match res {
+                Ok((srv, _url)) => {
+                    state.loopback_stream = Some(srv);
+                    state.set_info("Streaming to VLC media player…");
+                }
+                Err(e) => state.set_error(e),
+            }
+            Task::none()
+        }
+
+        // ---------------- Video Conversion to MP4 ----------------
+        Message::ConvertToMp4(node) => {
+            if state.is_converting() {
+                state.set_error("A video conversion is already running.");
+                return Task::none();
+            }
+            let local_copy = state.offline.valid_local_copy(
+                &state.paths.offline_dir,
+                &node.drive_id,
+                &node.path,
+                &node.etag(),
+                node.size,
+            );
+            let prov = active_provider(state, &node.drive_id);
+            let temp_dir = state.paths.temp_dir.clone();
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cancel_bg = Arc::clone(&cancel);
+            let prog_arc = Arc::clone(&state.convert_progress);
+            let stem = node
+                .name
+                .rsplit_once('.')
+                .map(|(s, _)| s)
+                .unwrap_or(&node.name)
+                .to_string();
+            let out_path = default_converted_dir().join(format!("{stem}.mp4"));
+            let name_for_prog = node.name.clone();
+            if let Ok(mut g) = prog_arc.lock() {
+                *g = Some((name_for_prog.clone(), 0.0));
+            }
+            state.convert_cancel = Some(cancel);
+            state.set_info(format!(
+                "Converting \"{}\" to MP4 (H.264 + AAC)…",
+                node.name
+            ));
+            Task::perform(
+                async move {
+                    let (input_path, cleanup_tmp) = if let Some(lp) = local_copy {
+                        (lp, false)
+                    } else if let Some(p) = prov
+                        && p.status().state == telefiles_providers::ProviderState::Connected
+                    {
+                        let tmp =
+                            temp_dir.join(format!("conv-{}-{}", uuid::Uuid::new_v4(), node.name));
+                        let (_tx, rx) = watch::channel(false);
+                        let pf = Arc::new(|_, _| {});
+                        p.download_file(&node, &tmp, rx, pf)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        (tmp, true)
+                    } else {
+                        return Err(
+                            "Connect this drive or mark the video Offline before converting."
+                                .into(),
+                        );
+                    };
+                    let out_c = out_path.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let r = convert_to_mp4(&input_path, &out_c, &cancel_bg, |pct| {
+                            if let Ok(mut g) = prog_arc.lock() {
+                                *g = Some((name_for_prog.clone(), pct));
+                            }
+                        });
+                        if cleanup_tmp {
+                            let _ = std::fs::remove_file(&input_path);
+                        }
+                        r.map(|()| out_c).map_err(|e| e.to_string())
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
+                },
+                Message::ConvertDone,
+            )
+        }
+        Message::ConvertCancel => {
+            if let Some(cancel) = state.convert_cancel.take() {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Ok(mut g) = state.convert_progress.lock() {
+                *g = None;
+            }
+            state.set_info("Video conversion cancelled.");
+            Task::none()
+        }
+        Message::ConvertDone(res) => {
+            state.convert_cancel = None;
+            if let Ok(mut g) = state.convert_progress.lock() {
+                *g = None;
+            }
+            match res {
+                Ok(out) => state.set_info(format!("Converted MP4 saved to {}", out.display())),
+                Err(e) => {
+                    if e != "Operation cancelled" {
+                        state.set_error(e);
+                    }
+                }
+            }
+            Task::none()
+        }
+
+        // ---------------- Chromecast & DLNA TV Casting ----------------
+        Message::OpenCastModal(node) => {
+            state.stop_player();
+            state.modal = ModalState::Cast { node };
+            update(state, Message::CastScanDevices)
+        }
+        Message::CastScanDevices => {
+            state.cast_scanning = true;
+            Task::perform(
+                async move { discover_cast_devices(Duration::from_secs(3)).await },
+                Message::CastDevicesFound,
+            )
+        }
+        Message::CastDevicesFound(list) => {
+            state.cast_scanning = false;
+            state.cast_devices = list;
+            Task::none()
+        }
+        Message::CastStartOn(device) => {
+            let Some(node) = (match &state.modal {
+                ModalState::Cast { node } => Some(node.clone()),
+                _ => None,
+            }) else {
+                return Task::none();
+            };
+            state.stop_cast();
+            let local_copy = state.offline.valid_local_copy(
+                &state.paths.offline_dir,
+                &node.drive_id,
+                &node.path,
+                &node.etag(),
+                node.size,
+            );
+            let sidecar = find_sidecar_subtitle(state, &node);
+            let prov = active_provider(state, &node.drive_id);
+            let subs_on = state.cast_subs_enabled;
+            state.set_info(format!("Connecting to {}…", device.name));
+            Task::perform(
+                async move {
+                    let lan_ip = local_ip_for(&device.ip)
+                        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+                    let srv = Arc::new(
+                        StreamServer::start_lan(lan_ip)
+                            .await
+                            .map_err(|e| e.to_string())?,
+                    );
+                    let sub_vtt = if subs_on
+                        && let Some((snode, spath)) = sidecar
+                        && let Ok(raw) = tokio::fs::read(&spath).await
+                        && let Ok(cues) = parse_subtitles(&raw, &snode.name, 0)
+                    {
+                        Some(render_webvtt(&cues).into_bytes())
+                    } else {
+                        None
+                    };
+                    let source = if let Some(lp) = local_copy {
+                        StreamSource::LocalFile {
+                            path: lp,
+                            mime: node.mime.clone(),
+                            name: node.name.clone(),
+                        }
+                    } else if let Some(p) = prov
+                        && p.status().state == telefiles_providers::ProviderState::Connected
+                    {
+                        StreamSource::ProviderRange {
+                            provider: p,
+                            node: node.clone(),
+                        }
+                    } else {
+                        return Err("Download the file, mark it Offline, or connect this drive before casting.".into());
+                    };
+                    let (tok, media_url, sub_url) = srv.register(source, sub_vtt);
+                    let sess = start_cast_session(device, node.name, media_url, node.mime, sub_url)
+                        .map_err(|e| e.to_string())?;
+                    Ok(crate::messages::CastHandles::new(srv, tok, sess))
+                },
+                Message::CastStarted,
+            )
+        }
+        Message::CastStarted(res) => match res {
+            Ok(handles) => {
+                if let Some((srv, tok, sess)) = handles.take() {
+                    state.cast_status = Some(sess.snapshot());
+                    state.cast_stream = Some(srv);
+                    state.cast_stream_token = Some(tok);
+                    state.cast_session = Some(sess);
+                }
+                Task::none()
+            }
+            Err(e) => {
+                state.set_error(e);
+                Task::none()
+            }
+        },
+        Message::CastPlay => {
+            if let Some(ref s) = state.cast_session {
+                s.send(telefiles_platform::CastCommand::Play);
+            }
+            Task::none()
+        }
+        Message::CastPause => {
+            if let Some(ref s) = state.cast_session {
+                s.send(telefiles_platform::CastCommand::Pause);
+            }
+            Task::none()
+        }
+        Message::CastStop => {
+            state.stop_cast();
+            state.set_info("Casting stopped.");
+            Task::none()
+        }
+        Message::CastSeekSecs(secs) => {
+            if let Some(ref s) = state.cast_session {
+                s.send(telefiles_platform::CastCommand::Seek(secs.max(0.0)));
+            }
+            Task::none()
+        }
+        Message::CastVolumeChanged(vol) => {
+            if let Some(ref s) = state.cast_session {
+                s.send(telefiles_platform::CastCommand::SetVolume(vol));
+            }
+            Task::none()
+        }
+        Message::CastToggleMute => {
+            let next = !state.cast_status.as_ref().is_some_and(|s| s.muted);
+            if let Some(ref s) = state.cast_session {
+                s.send(telefiles_platform::CastCommand::SetMuted(next));
+            }
+            Task::none()
+        }
+        Message::CastToggleSubtitles(on) => {
+            state.cast_subs_enabled = on;
+            if let Some(ref s) = state.cast_session {
+                s.send(telefiles_platform::CastCommand::ToggleSubtitles(on));
+            }
+            Task::none()
+        }
+
+        // ---------------- Proxy Probe & Tool Download ----------------
+        Message::TestProxy(id) => {
+            let Some(srv) = state
+                .config
+                .proxy
+                .servers
+                .iter()
+                .find(|s| s.id == id)
+                .cloned()
+            else {
+                return Task::none();
+            };
+            state.proxy_probing.insert(id.clone());
+            Task::perform(
+                async move {
+                    let res = probe_proxy(&srv, Duration::from_secs(8)).await;
+                    (id, res)
+                },
+                |(id, res)| Message::ProxyTested {
+                    id,
+                    status: res.status,
+                    latency_ms: res.latency_ms,
+                    detail: res.detail,
+                },
+            )
+        }
+        Message::ProxyTested {
+            id,
+            status,
+            latency_ms,
+            detail,
+        } => {
+            state.proxy_probing.remove(&id);
+            state
+                .proxy_probe_results
+                .insert(id, (status, latency_ms, detail.clone()));
+            if matches!(status, telefiles_providers::ProxyProbeStatus::Unreachable) {
+                state.set_error(format!("Proxy test failed: {detail}"));
+            } else {
+                state.set_info(format!("Proxy test: {detail} ({latency_ms} ms)"));
+            }
+            Task::none()
+        }
+        Message::DownloadRclone => {
+            state.rclone_downloading = true;
+            let data_dir = state.paths.data_dir.clone();
+            state.set_info("Downloading official rclone (SHA-256 verified)…");
+            Task::perform(
+                async move {
+                    download_official_rclone(&data_dir)
+                        .await
+                        .map_err(|e| e.to_string())
+                },
+                Message::DownloadRcloneDone,
+            )
+        }
+        Message::DownloadRcloneDone(res) => {
+            state.rclone_downloading = false;
+            match res {
+                Ok(path) => {
+                    state.rclone_found = Some(path.clone());
+                    state.set_info(format!("Installed verified rclone at {}", path.display()));
+                }
+                Err(e) => state.set_error(format!("Could not install rclone: {e}")),
+            }
+            Task::none()
+        }
+        Message::OpenMountDriverHelp => {
+            let _ = open_url(mount_driver_help_url());
             Task::none()
         }
     }

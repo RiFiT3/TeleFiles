@@ -44,3 +44,17 @@ All numbers below were measured directly on the same headless Linux machine with
    - Teldra's `src/cifra.js` generated a `TDE1` encrypted file payload, `tde1:` caption, and `TDKB v2` drive backup fixture; TeleFiles verified byte-exact decryption in `cargo test -p telefiles-core --test teldra_interop`.
 4. **Honesty disclaimer**:
    - These measurements come from a single headless Linux x86_64 VM. Actual numbers vary with CPU architecture, OS window compositor, disk speed, display HiDPI scale, and live cloud network latency. No universal cross-hardware claims are implied.
+
+## v0.2.0 Re-Verification (Same Linux Host, `Xvfb :97`)
+
+Measured on `target/release/telefiles` (`v0.2.0`, adding embedded `ffmpeg` + `cpal` video/audio player, Chromecast/DLNA casting, HTTP/MTProto loopback proxy bridge, PKCE loopback OAuth, and SHA-256 `rclone` installer):
+
+| Metric | TeleFiles v0.2.0 (measured) |
+|---|---|
+| `TELEFILES_FIRST_STATE_MS` (4 runs) | **47.80–52.89 ms** |
+| X11 window mapped (`xdotool search`) | **19.2–21.3 ms** |
+| Idle RSS (2 s after launch) | **26.8–27.3 MiB** (`27,400–27,988 kB`) |
+| Idle CPU (2 s window) | **0.00%** |
+| Release binary size (`strip = "symbols"`) | **27.0 MiB** (`28,332,576 bytes`) |
+| Debian package size (`.deb`) | **9.3 MiB** (`9,704,228 bytes`) |
+

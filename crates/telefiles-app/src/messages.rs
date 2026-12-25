@@ -4,10 +4,13 @@ use telefiles_core::config::{SortField, ThemePreference, ViewMode};
 use telefiles_core::i18n::Language;
 use telefiles_core::index::{DriveKind, IndexNode};
 use telefiles_core::proxy::{ProxyKind, ProxyServer};
+use telefiles_core::subtitles::SubtitleCue;
 use telefiles_core::sync::{SyncMode, SyncPlan};
 use telefiles_core::transfers::ConflictStrategy;
-use telefiles_platform::MediaCapabilities;
-use telefiles_providers::{DriveDescriptor, ProviderStatus, TelegramChannelInfo};
+use telefiles_platform::{ActiveCastSession, CastCompatReport, CastDevice, MediaCapabilities};
+use telefiles_providers::{
+    DriveDescriptor, ProviderStatus, ProxyProbeStatus, StreamServer, TelegramChannelInfo,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveSection {
@@ -93,6 +96,9 @@ pub enum ModalState {
     CopyToDrive {
         node: IndexNode,
         target_drive_id: String,
+    },
+    Cast {
+        node: IndexNode,
     },
 }
 
@@ -313,6 +319,54 @@ pub enum Message {
     BgPollSecsChanged(String),
     MaxConcurrentChanged(String),
     SaveRateLimits,
+
+    // Embedded native player & loopback streaming
+    PlayerTick,
+    PlayerTogglePause,
+    PlayerSeek(f64),
+    PlayerJumpSecs(i64),
+    PlayerVolumeChanged(f32),
+    PlayerToggleMute,
+    PlayerSpeedChanged(f32),
+    PlayerToggleSubtitles,
+    PlayerStreamReady {
+        path: String,
+        result: Result<PlayerStreamInfo, String>,
+    },
+    VlcStreamReady(Result<(Arc<StreamServer>, String), String>),
+
+    // Video conversion to MP4 (H.264 + AAC)
+    ConvertToMp4(IndexNode),
+    ConvertCancel,
+    ConvertDone(Result<PathBuf, String>),
+
+    // Chromecast & DLNA/UPnP TV casting
+    OpenCastModal(IndexNode),
+    CastScanDevices,
+    CastDevicesFound(Vec<CastDevice>),
+    CastStartOn(CastDevice),
+    CastStarted(Result<CastHandles, String>),
+    CastPlay,
+    CastPause,
+    CastStop,
+    CastSeekSecs(f64),
+    CastVolumeChanged(f32),
+    CastToggleMute,
+    CastToggleSubtitles(bool),
+
+    // OAuth loopback & Proxy probe & Tool download
+    GdLoopbackStarted(Result<OAuthLoopbackInfo, String>),
+    GdCancelOAuth,
+    TestProxy(String),
+    ProxyTested {
+        id: String,
+        status: ProxyProbeStatus,
+        latency_ms: u64,
+        detail: String,
+    },
+    DownloadRclone,
+    DownloadRcloneDone(Result<PathBuf, String>),
+    OpenMountDriverHelp,
 }
 
 /// Snapshot metadata for drives shown in sidebar.
@@ -420,5 +474,75 @@ impl MountHandles {
 impl std::fmt::Debug for MountHandles {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("MountHandles(..)")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PlayerStreamInfo {
+    pub source: String,
+    pub stream_token: Option<String>,
+    pub loopback: Option<Arc<StreamServer>>,
+    pub is_audio: bool,
+    pub sub_cues: Vec<SubtitleCue>,
+    pub sub_label: String,
+    pub compat_hint: Option<CastCompatReport>,
+}
+
+type CastSlot = (Arc<StreamServer>, String, ActiveCastSession);
+
+#[derive(Clone)]
+pub struct CastHandles {
+    inner: Arc<Mutex<Option<CastSlot>>>,
+}
+
+impl CastHandles {
+    pub fn new(server: Arc<StreamServer>, token: String, session: ActiveCastSession) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Some((server, token, session)))),
+        }
+    }
+
+    pub fn take(&self) -> Option<CastSlot> {
+        self.inner.lock().ok().and_then(|mut g| g.take())
+    }
+}
+
+impl std::fmt::Debug for CastHandles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CastHandles(..)")
+    }
+}
+
+#[derive(Clone)]
+pub struct OAuthLoopbackInfo {
+    pub auth_url: String,
+    pub redirect_uri: String,
+    pub pkce: telefiles_providers::PkceChallenge,
+    listener: Arc<Mutex<Option<tokio::net::TcpListener>>>,
+}
+
+impl OAuthLoopbackInfo {
+    pub fn new(
+        auth_url: String,
+        redirect_uri: String,
+        pkce: telefiles_providers::PkceChallenge,
+        listener: tokio::net::TcpListener,
+    ) -> Self {
+        Self {
+            auth_url,
+            redirect_uri,
+            pkce,
+            listener: Arc::new(Mutex::new(Some(listener))),
+        }
+    }
+
+    pub fn take_listener(&self) -> Option<tokio::net::TcpListener> {
+        self.listener.lock().ok().and_then(|mut g| g.take())
+    }
+}
+
+impl std::fmt::Debug for OAuthLoopbackInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OAuthLoopbackInfo(..)")
     }
 }

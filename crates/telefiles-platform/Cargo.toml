@@ -22,6 +22,11 @@ base64.workspace = true
 rand.workspace = true
 sha1.workspace = true
 hex.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+tokio-rustls.workspace = true
+cpal.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

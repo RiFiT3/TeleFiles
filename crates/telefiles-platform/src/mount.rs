@@ -121,35 +121,41 @@ impl Drop for ManagedMount {
     }
 }
 
-/// Discovers `rclone` alongside the app or on `PATH`.
+use crate::tools::find_tool;
+
+/// Discovers `rclone` in `<data_dir>/tools`, `<exe_dir>/vendor`, common OS dirs, or `PATH`.
 pub fn find_rclone() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
+    find_rclone_in(None)
+}
+
+pub fn find_rclone_in(data_dir: Option<&Path>) -> Option<PathBuf> {
+    find_tool(
+        if cfg!(target_os = "windows") {
+            &["rclone.exe", "rclone"]
+        } else {
+            &["rclone"]
+        },
+        "version",
+        data_dir,
+    )
+}
+
+/// Returns the first free Windows drive letter from `Z:` down to `D:`.
+pub fn free_windows_drive_letter() -> Option<String> {
+    #[cfg(target_os = "windows")]
     {
-        #[cfg(target_os = "windows")]
-        candidates.push(dir.join("vendor").join("rclone.exe"));
-        #[cfg(not(target_os = "windows"))]
-        candidates.push(dir.join("vendor").join("rclone"));
-    }
-    for c in candidates {
-        if c.is_file() {
-            return Some(c);
+        for letter in (b'D'..=b'Z').rev() {
+            let root = format!("{}:\\", letter as char);
+            if !Path::new(&root).exists() {
+                return Some(format!("{}:", letter as char));
+            }
         }
+        None
     }
-    let bin = if cfg!(target_os = "windows") {
-        "rclone.exe"
-    } else {
-        "rclone"
-    };
-    let ok = Command::new(bin)
-        .arg("version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if ok { Some(PathBuf::from(bin)) } else { None }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
 }
 
 /// Checks platform mount driver prerequisites (WinFsp on Windows, fuse3/macFUSE on Unix).
@@ -273,7 +279,32 @@ pub fn is_mounted(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub fn is_mounted(path: &Path) -> bool {
+    let target_s = path.to_string_lossy();
+    Command::new("mount")
+        .output()
+        .ok()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|line| line.contains(&format!(" on {target_s} ")))
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
+pub fn is_mounted(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let root = if s.len() == 2 && s.ends_with(':') {
+        format!("{s}\\")
+    } else {
+        s.into_owned()
+    };
+    Path::new(&root).exists()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub fn is_mounted(_path: &Path) -> bool {
     false
 }
@@ -392,7 +423,35 @@ fn is_rclone_pid_alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn is_rclone_pid_alive(pid: u32) -> bool {
+    Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .output()
+        .ok()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .to_ascii_lowercase()
+                .contains("rclone")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
+fn is_rclone_pid_alive(pid: u32) -> bool {
+    Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output()
+        .ok()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .to_ascii_lowercase()
+                .contains("rclone")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn is_rclone_pid_alive(_pid: u32) -> bool {
     false
 }
@@ -428,9 +487,10 @@ pub fn spawn_rclone_mount(
     vfs_max_age: &str,
     is_gdrive: bool,
 ) -> Result<ManagedMount> {
-    let rclone = find_rclone().ok_or_else(|| TeleFilesError::ToolMissing {
+    let rclone = find_rclone_in(Some(data_dir)).ok_or_else(|| TeleFilesError::ToolMissing {
         tool: "rclone".into(),
-        install_hint: "Install rclone (e.g. `sudo apt install rclone fuse3`, `brew install rclone`, or place rclone.exe in vendor/).".into(),
+        install_hint: "Click 'Download rclone' in Settings -> Mounts, or install rclone manually."
+            .into(),
     })?;
     if let Err(msg) = mount_driver_status() {
         return Err(TeleFilesError::Mount(msg));
@@ -444,6 +504,7 @@ pub fn spawn_rclone_mount(
             .collect::<String>()
     );
     let conf_path = data_dir.join(format!("rclone-{remote_name}.conf"));
+    let log_path = data_dir.join(format!("rclone-{remote_name}.log"));
     let cache_dir = data_dir.join("cache").join(&remote_name);
     fs::create_dir_all(&cache_dir)
         .map_err(|e| TeleFilesError::io("creating rclone cache dir", e))?;
@@ -516,6 +577,7 @@ pub fn spawn_rclone_mount(
         mount_point,
         "--vfs-cache-mode",
         "writes",
+        "--vfs-fast-fingerprint",
         "--vfs-cache-max-size",
         vfs_max_size,
         "--vfs-cache-max-age",
@@ -524,6 +586,10 @@ pub fn spawn_rclone_mount(
         "1m",
         "--vfs-write-back",
         "2s",
+        "--dir-cache-time",
+        "5m",
+        "--attr-timeout",
+        "1s",
         "--vfs-read-chunk-size",
         if is_gdrive { "1M" } else { "16M" },
         "--vfs-read-chunk-size-limit",
@@ -546,18 +612,39 @@ pub fn spawn_rclone_mount(
         &rc_pass,
         "--log-level",
         "NOTICE",
+        "--log-file",
+        &log_path.to_string_lossy(),
     ]);
     if is_gdrive {
         cmd.args(["--buffer-size", "0"]);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-    let child = cmd.spawn().map_err(|e| TeleFilesError::ProcessFailed {
+    let _ = fs::remove_file(&log_path);
+    let mut child = cmd.spawn().map_err(|e| TeleFilesError::ProcessFailed {
         tool: "rclone".into(),
         message: e.to_string(),
     })?;
+    std::thread::sleep(Duration::from_millis(450));
+    if let Ok(Some(exit_status)) = child.try_wait() {
+        let tail = fs::read_to_string(&log_path)
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| format!("rclone exited with {exit_status}"));
+        return Err(TeleFilesError::Mount(tail));
+    }
     let pid = child.id();
     record_pid(data_dir, pid, mount_point);
 

@@ -445,8 +445,8 @@ pub fn preview_tile_widget<'a>(
         return container(icons::folder((h * 0.56).min(56.0), p.accent))
             .width(Length::Fixed(w))
             .height(Length::Fixed(h))
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
+            .align_x(iced::alignment::Horizontal::Center)
+            .align_y(iced::alignment::Vertical::Center)
             .style(move |_| container::Style {
                 background: Some(p.accent_soft.into()),
                 border: Border {
@@ -471,8 +471,8 @@ pub fn preview_tile_widget<'a>(
         )
         .width(Length::Fixed(w))
         .height(Length::Fixed(h))
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
+        .align_x(iced::alignment::Horizontal::Center)
+        .align_y(iced::alignment::Vertical::Center)
         .clip(true)
         .style(move |_| container::Style {
             background: Some(
@@ -499,8 +499,8 @@ pub fn preview_tile_widget<'a>(
         )
         .width(Length::Fixed(w))
         .height(Length::Fixed(h))
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
+        .align_x(iced::alignment::Horizontal::Center)
+        .align_y(iced::alignment::Vertical::Center)
         .clip(true)
         .style(move |_| container::Style {
             background: Some(p.surface_alt.into()),
@@ -522,8 +522,8 @@ pub fn preview_tile_widget<'a>(
             )
             .width(Length::Fixed(w))
             .height(Length::Fixed(h))
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
+            .align_x(iced::alignment::Horizontal::Center)
+            .align_y(iced::alignment::Vertical::Center)
             .clip(true)
             .style(move |_| container::Style {
                 background: Some(p.surface_alt.into()),

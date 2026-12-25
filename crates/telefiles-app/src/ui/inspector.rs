@@ -77,12 +77,46 @@ pub fn view(state: &TeleFilesState, p: Palette) -> Element<'_, Message> {
 
     if node.mime.starts_with("video/") || node.mime.starts_with("audio/") {
         actions = actions.push(
+            button(text("Cast to TV…").size(12))
+                .width(Length::Fill)
+                .padding([6, 10])
+                .style(theme::secondary_btn(p))
+                .on_press(Message::OpenCastModal(node.clone())),
+        );
+        actions = actions.push(
             button(text("Open in VLC").size(12))
                 .width(Length::Fill)
                 .padding([6, 10])
                 .style(theme::secondary_btn(p))
                 .on_press(Message::OpenInVlc(node.clone())),
         );
+    }
+    if node.mime.starts_with("video/") {
+        let conv_label = if let Ok(guard) = state.convert_progress.lock()
+            && let Some((ref cname, pct)) = *guard
+            && cname == &node.name
+        {
+            Some(format!("Converting… {:.0}% (Cancel)", pct * 100.0))
+        } else {
+            None
+        };
+        if let Some(lbl) = conv_label {
+            actions = actions.push(
+                button(text(lbl).size(12))
+                    .width(Length::Fill)
+                    .padding([6, 10])
+                    .style(theme::danger_btn(p))
+                    .on_press(Message::ConvertCancel),
+            );
+        } else if !state.is_converting() {
+            actions = actions.push(
+                button(text("Convert to MP4").size(12))
+                    .width(Length::Fill)
+                    .padding([6, 10])
+                    .style(theme::secondary_btn(p))
+                    .on_press(Message::ConvertToMp4(node.clone())),
+            );
+        }
     }
 
     if node.kind == NodeKind::File && state.drives.len() > 1 {

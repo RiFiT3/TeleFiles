@@ -39,12 +39,14 @@ Section: utils
 Priority: optional
 Architecture: ${ARCH}
 Maintainer: RiFiT3 <https://github.com/RiFiT3/TeleFiles>
+Depends: libasound2t64 | libasound2
 Recommends: rclone, fuse3, ffmpeg, vlc
 Description: Fast native Rust desktop client for Telegram-backed files and Google Drive
  TeleFiles is an independent, Rust-native desktop file manager using Iced.
  It supports TeleDrive-compatible Telegram drives, AES-256-GCM encryption,
- Google Drive delta sync, folder synchronization, offline files, and optional
- rclone system-drive mounting.
+ Google Drive delta sync with loopback OAuth, SOCKS5/HTTP/MTProto proxies,
+ embedded media playback with subtitles, Chromecast/DLNA casting, folder sync,
+ offline files, and optional rclone system-drive mounting.
 EOF
 
 mkdir -p "$ROOT/target/debian"

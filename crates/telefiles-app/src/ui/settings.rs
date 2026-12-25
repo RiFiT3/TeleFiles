@@ -223,7 +223,7 @@ fn accounts_tab<'a>(state: &'a TeleFilesState, p: Palette) -> Element<'a, Messag
             text(gd_status.message).size(11).color(p.text_muted),
         ]
         .align_y(Alignment::Center),
-        text("Provide your Google Cloud Desktop OAuth Client ID and Client Secret, then generate an authorization URL with PKCE and paste the returned code. Existing rclone Drive configs can also be imported.")
+        text("Provide your Google Cloud Desktop OAuth Client ID and Client Secret, then click Start OAuth Login to sign in automatically in your browser (PKCE + local loopback callback). You can also import an existing rclone.conf.")
             .size(12)
             .color(p.text_muted),
         row![
@@ -264,22 +264,32 @@ fn accounts_tab<'a>(state: &'a TeleFilesState, p: Palette) -> Element<'a, Messag
 
     if let Some(ref url) = state.gd_oauth_url {
         gd_col = gd_col.push(
-            row![
-                text_input("Paste OAuth authorization code", &state.gd_oauth_code_input)
-                    .on_input(Message::GdOAuthCodeChanged)
-                    .padding([7, 10])
-                    .width(Length::Fill)
-                    .style(theme::input_style(p)),
-                button(text("Exchange Code").size(12).color(iced::Color::WHITE))
-                    .padding([7, 12])
-                    .style(theme::primary_btn(p))
-                    .on_press(Message::GdExchangeCode),
-                button(text("Open URL").size(12))
-                    .padding([7, 12])
-                    .style(theme::secondary_btn(p))
-                    .on_press(Message::OpenExternalUrl(url.clone())),
+            column![
+                text("Waiting for Google sign-in callback on 127.0.0.1… (or paste the code manually below for headless setups).")
+                    .size(11)
+                    .color(p.accent),
+                row![
+                    text_input("Paste OAuth authorization code (fallback)", &state.gd_oauth_code_input)
+                        .on_input(Message::GdOAuthCodeChanged)
+                        .padding([7, 10])
+                        .width(Length::Fill)
+                        .style(theme::input_style(p)),
+                    button(text("Exchange Code").size(12).color(iced::Color::WHITE))
+                        .padding([7, 12])
+                        .style(theme::primary_btn(p))
+                        .on_press(Message::GdExchangeCode),
+                    button(text("Open URL").size(12))
+                        .padding([7, 12])
+                        .style(theme::secondary_btn(p))
+                        .on_press(Message::OpenExternalUrl(url.clone())),
+                    button(text("Cancel").size(12))
+                        .padding([7, 12])
+                        .style(theme::danger_btn(p))
+                        .on_press(Message::GdCancelOAuth),
+                ]
+                .spacing(8),
             ]
-            .spacing(8),
+            .spacing(6),
         );
     }
 
@@ -319,10 +329,28 @@ fn mounts_tab<'a>(state: &'a TeleFilesState, p: Palette) -> Element<'a, Message>
                 text("TeleFiles manages rclone child processes safely, holds back dirty unfinished uploads before mounting, cleans dead FUSE mounts (ENOTCONN), and unmounts cleanly on exit.")
                     .size(12)
                     .color(p.text_muted),
-                button(text("Clean Up Orphan Mounts").size(12))
-                    .padding([6, 12])
-                    .style(theme::secondary_btn(p))
-                    .on_press(Message::CleanupOrphanMounts),
+                row![
+                    if state.rclone_found.is_none() {
+                        button(text(if state.rclone_downloading { "Downloading rclone…" } else { "Download rclone" }).size(12).color(iced::Color::WHITE))
+                            .padding([6, 12])
+                            .style(theme::primary_btn(p))
+                            .on_press_maybe((!state.rclone_downloading).then_some(Message::DownloadRclone))
+                    } else {
+                        button(text("Re-download rclone").size(12))
+                            .padding([6, 12])
+                            .style(theme::secondary_btn(p))
+                            .on_press_maybe((!state.rclone_downloading).then_some(Message::DownloadRclone))
+                    },
+                    button(text("Install Mount Driver…").size(12))
+                        .padding([6, 12])
+                        .style(theme::secondary_btn(p))
+                        .on_press(Message::OpenMountDriverHelp),
+                    button(text("Clean Up Orphan Mounts").size(12))
+                        .padding([6, 12])
+                        .style(theme::secondary_btn(p))
+                        .on_press(Message::CleanupOrphanMounts),
+                ]
+                .spacing(8),
             ]
             .spacing(8),
         )
@@ -446,7 +474,7 @@ fn cache_tab<'a>(state: &'a TeleFilesState, p: Palette) -> Element<'a, Message> 
 fn proxy_tab<'a>(state: &'a TeleFilesState, p: Palette) -> Element<'a, Message> {
     let mut col = column![
         text("Telegram Proxy").size(15).color(p.text),
-        text("Only Telegram traffic uses this proxy. SOCKS5 is wired directly into grammers-mtsender. Fake-TLS MTProto ('ee...' secrets) is rejected with a clear message.")
+        text("Only Telegram traffic uses this proxy. SOCKS5, HTTP CONNECT, and MTProto (16-byte standard & 'dd' padded) connect natively via an authenticated loopback bridge. Fake-TLS MTProto ('ee...' secrets) is rejected.")
             .size(12)
             .color(p.text_muted),
         checkbox(state.config.proxy.enabled)
@@ -502,6 +530,31 @@ fn proxy_tab<'a>(state: &'a TeleFilesState, p: Palette) -> Element<'a, Message> 
 
     for s in &state.config.proxy.servers {
         let active = state.config.proxy.active_id == s.id;
+        let probing = state.proxy_probing.contains(&s.id);
+        let probe_badge: Element<'a, Message> = if probing {
+            container(text("Testing…").size(10).color(p.accent))
+                .padding([3, 7])
+                .style(theme::pill_style(p.accent_soft, p.accent))
+                .into()
+        } else if let Some((status, ms, _detail)) = state.proxy_probe_results.get(&s.id) {
+            let (label, fg, bg) = match status {
+                telefiles_providers::ProxyProbeStatus::Responded => {
+                    (format!("Responded · {ms} ms"), p.success, p.surface_alt)
+                }
+                telefiles_providers::ProxyProbeStatus::Reachable => {
+                    (format!("Reachable · {ms} ms"), p.warning, p.orange_soft)
+                }
+                telefiles_providers::ProxyProbeStatus::Unreachable => {
+                    ("Unreachable".into(), p.danger, p.surface_alt)
+                }
+            };
+            container(text(label).size(10).color(fg))
+                .padding([3, 7])
+                .style(theme::pill_style(bg, fg))
+                .into()
+        } else {
+            text("").size(10).into()
+        };
         col = col.push(
             container(
                 row![
@@ -515,6 +568,11 @@ fn proxy_tab<'a>(state: &'a TeleFilesState, p: Palette) -> Element<'a, Message> 
                     .size(12)
                     .color(p.text)
                     .width(Length::Fill),
+                    probe_badge,
+                    button(text(if probing { "…" } else { "Test" }).size(11))
+                        .padding([4, 9])
+                        .style(theme::secondary_btn(p))
+                        .on_press_maybe((!probing).then_some(Message::TestProxy(s.id.clone()))),
                     button(text(if active { "Active" } else { "Use" }).size(11))
                         .padding([4, 9])
                         .style(theme::nav_btn(p, active))

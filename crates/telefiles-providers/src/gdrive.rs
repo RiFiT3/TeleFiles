@@ -409,6 +409,167 @@ impl GoogleDriveProvider {
         Ok(())
     }
 
+    /// Binds a temporary `127.0.0.1:0` loopback listener for automatic Desktop OAuth sign-in
+    /// (replacing deprecated `urn:ietf:wg:oauth:2.0:oob`). Returns `(auth_url, redirect_uri, pkce, listener)`.
+    pub async fn bind_oauth_loopback(
+        &self,
+    ) -> Result<(String, String, PkceChallenge, tokio::net::TcpListener)> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| TeleFilesError::io("binding Google OAuth loopback port", e))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| TeleFilesError::io("reading Google OAuth loopback port", e))?
+            .port();
+        let redirect_uri = format!("http://127.0.0.1:{port}/oauth/callback");
+        let pkce = PkceChallenge::generate();
+        let auth_url = self.build_oauth_url(&redirect_uri, &pkce)?;
+        Ok((auth_url, redirect_uri, pkce, listener))
+    }
+
+    /// Waits for Google's redirect on `listener`, validates `state` in constant time,
+    /// renders a clean browser confirmation page, and exchanges the code for tokens.
+    pub async fn complete_oauth_loopback(
+        &self,
+        listener: tokio::net::TcpListener,
+        redirect_uri: &str,
+        pkce: &PkceChallenge,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<()> {
+        use subtle::ConstantTimeEq;
+        use tokio::io::AsyncBufReadExt;
+
+        let deadline = tokio::time::sleep(Duration::from_secs(300));
+        tokio::pin!(deadline);
+
+        loop {
+            let (stream, _) = tokio::select! {
+                _ = &mut deadline => {
+                    return Err(TeleFilesError::AuthRequired("Google OAuth sign-in timed out after 5 minutes.".into()));
+                }
+                _ = cancel.changed() => {
+                    if *cancel.borrow() {
+                        return Err(TeleFilesError::Cancelled);
+                    }
+                    continue;
+                }
+                accepted = listener.accept() => {
+                    accepted.map_err(|e| TeleFilesError::io("accepting Google OAuth callback", e))?
+                }
+            };
+
+            let mut reader = tokio::io::BufReader::new(stream);
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            // Drain headers up to 16 KiB so the browser receives a clean HTTP response.
+            let mut drained = 0usize;
+            loop {
+                let mut h = String::new();
+                let n = reader.read_line(&mut h).await.unwrap_or(0);
+                drained += n;
+                if n == 0 || h == "\r\n" || h == "\n" || drained > 16384 {
+                    break;
+                }
+            }
+            let target = req_line.split_whitespace().nth(1).unwrap_or("/");
+            if target.starts_with("/favicon") {
+                let mut s = reader.into_inner();
+                write_oauth_html(&mut s, "404 Not Found", "Not found", "No icon here.", false)
+                    .await;
+                continue;
+            }
+            let parsed = url::Url::parse(&format!("http://127.0.0.1{target}"))
+                .map_err(|_| TeleFilesError::Format("Invalid OAuth callback URL.".into()))?;
+            let mut code = None;
+            let mut state = None;
+            let mut oauth_err = None;
+            for (k, v) in parsed.query_pairs() {
+                match k.as_ref() {
+                    "code" => code = Some(v.into_owned()),
+                    "state" => state = Some(v.into_owned()),
+                    "error" => oauth_err = Some(v.into_owned()),
+                    "error_description" => {
+                        oauth_err = Some(v.into_owned());
+                    }
+                    _ => {}
+                }
+            }
+            let mut s = reader.into_inner();
+            if let Some(err) = oauth_err {
+                write_oauth_html(
+                    &mut s,
+                    "400 Bad Request",
+                    "Google sign-in cancelled",
+                    &format!("Google returned: {}", escape_html_text(&err)),
+                    false,
+                )
+                .await;
+                return Err(TeleFilesError::AuthRejected {
+                    reason: AuthRejectReason::InvalidCredentials,
+                    detail: err,
+                });
+            }
+            let got_state = state.unwrap_or_default();
+            if !bool::from(got_state.as_bytes().ct_eq(pkce.state.as_bytes())) {
+                write_oauth_html(
+                    &mut s,
+                    "400 Bad Request",
+                    "Security check failed",
+                    "The OAuth state token did not match. Return to TeleFiles and try again.",
+                    false,
+                )
+                .await;
+                return Err(TeleFilesError::AuthRejected {
+                    reason: AuthRejectReason::InvalidCredentials,
+                    detail: "OAuth state mismatch (CSRF check failed).".into(),
+                });
+            }
+            let Some(code) = code.filter(|c| !c.trim().is_empty()) else {
+                write_oauth_html(
+                    &mut s,
+                    "400 Bad Request",
+                    "Missing authorization code",
+                    "Google did not return an authorization code. Please retry in TeleFiles.",
+                    false,
+                )
+                .await;
+                return Err(TeleFilesError::AuthRequired(
+                    "OAuth callback did not contain a code.".into(),
+                ));
+            };
+
+            let res = self
+                .exchange_oauth_code(&code, redirect_uri, &pkce.verifier)
+                .await;
+            match res {
+                Ok(()) => {
+                    write_oauth_html(
+                        &mut s,
+                        "200 OK",
+                        "TeleFiles is connected",
+                        "Google Drive authorization succeeded. You can close this browser tab and return to TeleFiles.",
+                        true,
+                    )
+                    .await;
+                    return Ok(());
+                }
+                Err(e) => {
+                    write_oauth_html(
+                        &mut s,
+                        "500 Internal Server Error",
+                        "Could not finish sign-in",
+                        &escape_html_text(&e.to_string()),
+                        false,
+                    )
+                    .await;
+                    return Err(e);
+                }
+            }
+        }
+    }
+
     pub fn disconnect(&self) -> Result<()> {
         let _ = self.secrets.delete(slots::GDRIVE_ACCESS_TOKEN);
         let _ = self.secrets.delete(slots::GDRIVE_REFRESH_TOKEN);
@@ -1510,6 +1671,44 @@ impl StorageProvider for GoogleDriveProvider {
     }
 }
 
+fn escape_html_text(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+async fn write_oauth_html(
+    stream: &mut tokio::net::TcpStream,
+    status: &str,
+    title: &str,
+    message: &str,
+    ok: bool,
+) {
+    let accent = if ok { "#1B6EF3" } else { "#D14343" };
+    let body = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>TeleFiles</title>\
+<style>body{{font-family:system-ui,-apple-system,sans-serif;background:#F4F7FB;color:#111827;\
+display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}}\
+.card{{background:#fff;border:1px solid #E2E8F0;border-radius:14px;padding:32px 36px;\
+max-width:440px;text-align:center;box-shadow:0 4px 16px rgba(15,23,42,.06)}}\
+.dot{{width:44px;height:44px;border-radius:22px;background:{accent};color:#fff;\
+display:inline-flex;align-items:center;justify-content:center;font-size:22px;margin-bottom:14px}}\
+h1{{font-size:20px;margin:0 0 10px}}p{{font-size:14px;color:#475569;line-height:1.5;margin:0}}</style>\
+</head><body><div class=\"card\"><div class=\"dot\">{}</div><h1>{}</h1><p>{}</p></div></body></html>",
+        if ok { "&#10003;" } else { "!" },
+        title,
+        message
+    );
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.flush().await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1520,5 +1719,96 @@ mod tests {
         let ob = rclone_obscure_token(secret);
         assert_ne!(ob, secret);
         assert_eq!(rclone_reveal_token(&ob).unwrap(), secret);
+    }
+
+    #[tokio::test]
+    async fn oauth_loopback_validates_state_and_exchanges_code() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        // Start a mock OAuth token endpoint.
+        let tok_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tok_addr = tok_listener.local_addr().unwrap();
+        let tok_task = tokio::spawn(async move {
+            let (stream, _) = tok_listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            let mut content_len = 0usize;
+            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+                line.clear();
+            }
+            let mut body_buf = vec![0u8; content_len];
+            let _ = reader.read_exact(&mut body_buf).await;
+            let req_body = String::from_utf8_lossy(&body_buf);
+            assert!(req_body.contains("code=test-auth-code"));
+            assert!(req_body.contains("code_verifier="));
+            let resp_body =
+                r#"{"access_token":"acc-123","refresh_token":"ref-456","expires_in":3600}"#;
+            let mut s = reader.into_inner();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(SecretStore::new(tmp.path()));
+        let gdrive = Arc::new(GoogleDriveProvider::with_endpoints(
+            tmp.path(),
+            secrets,
+            &format!("http://{tok_addr}"),
+            &format!("http://{tok_addr}"),
+            &format!("http://{tok_addr}/token"),
+        ));
+        gdrive.save_credentials("cid-test", "csec-test").unwrap();
+
+        let (auth_url, redirect_uri, pkce, listener) = gdrive.bind_oauth_loopback().await.unwrap();
+        assert!(auth_url.contains("code_challenge_method=S256"));
+        assert!(redirect_uri.starts_with("http://127.0.0.1:"));
+
+        let (_tx, rx) = watch::channel(false);
+        let gd_clone = Arc::clone(&gdrive);
+        let redir_clone = redirect_uri.clone();
+        let pkce_clone = pkce.clone();
+        let cb_task = tokio::spawn(async move {
+            gd_clone
+                .complete_oauth_loopback(listener, &redir_clone, &pkce_clone, rx)
+                .await
+        });
+
+        let callback_url = format!("{redirect_uri}?code=test-auth-code&state={}", pkce.state);
+        let html = reqwest::get(callback_url)
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(html.contains("TeleFiles is connected"));
+        cb_task.await.unwrap().unwrap();
+        let _ = tok_task.await;
+        assert_eq!(gdrive.access_token_snapshot().as_deref(), Some("acc-123"));
+
+        // CSRF state mismatch must be rejected
+        let (_url2, redir2, pkce2, listener2) = gdrive.bind_oauth_loopback().await.unwrap();
+        let (_tx2, rx2) = watch::channel(false);
+        let gd2 = Arc::clone(&gdrive);
+        let r2 = redir2.clone();
+        let cb2 = tokio::spawn(async move {
+            gd2.complete_oauth_loopback(listener2, &r2, &pkce2, rx2)
+                .await
+        });
+        let resp = reqwest::get(format!("{redir2}?code=evil&state=wrong-state"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 400);
+        assert!(cb2.await.unwrap().is_err());
     }
 }

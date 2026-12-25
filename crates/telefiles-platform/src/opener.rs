@@ -45,6 +45,31 @@ pub fn open_in_vlc(path: &Path, custom_vlc: &str) -> Result<()> {
     Ok(())
 }
 
+/// Launches VLC directly with a scoped `http://127.0.0.1:...` stream URL (for cloud playback).
+pub fn open_in_vlc_url(url: &str, custom_vlc: &str) -> Result<()> {
+    if !(url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")) {
+        return Err(TeleFilesError::InvalidPath(
+            "VLC stream URL must be a local loopback stream.".into(),
+        ));
+    }
+    let vlc = find_vlc(custom_vlc).ok_or_else(|| TeleFilesError::ToolMissing {
+        tool: "VLC".into(),
+        install_hint: "Install VLC Media Player or set its executable path in Settings -> General."
+            .into(),
+    })?;
+    Command::new(vlc)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| TeleFilesError::ProcessFailed {
+            tool: "VLC".into(),
+            message: e.to_string(),
+        })?;
+    Ok(())
+}
+
 fn open_with_os(target: &str) -> Result<()> {
     #[cfg(target_os = "linux")]
     let mut cmd = {

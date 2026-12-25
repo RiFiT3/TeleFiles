@@ -264,6 +264,7 @@ pub struct TelegramClientManager {
     session: Arc<JsonSession>,
     client: AsyncMutex<Option<Client>>,
     runner_abort: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    proxy_bridge: Mutex<Option<crate::proxy_bridge::LocalSocksBridge>>,
     rate_limiter: Arc<RateLimiter>,
     login_token: AsyncMutex<Option<LoginToken>>,
     pending_2fa: AsyncMutex<Option<PasswordToken>>,
@@ -278,6 +279,7 @@ impl TelegramClientManager {
             session: Arc::new(JsonSession::load_or_new(session_path)),
             client: AsyncMutex::new(None),
             runner_abort: Mutex::new(None),
+            proxy_bridge: Mutex::new(None),
             rate_limiter: Arc::new(RateLimiter::new(rate_cfg)),
             login_token: AsyncMutex::new(None),
             pending_2fa: AsyncMutex::new(None),
@@ -316,10 +318,16 @@ impl TelegramClientManager {
             }),
             ..Default::default()
         };
+
+        // Tear down any previous proxy bridge before starting a new one.
+        if let Some(old_bridge) = self.proxy_bridge.lock().unwrap().take() {
+            old_bridge.stop();
+        }
+
         if let Some(px) = proxy {
             match px.kind {
                 ProxyKind::Socks5 => {
-                    let url = if !px.username.is_empty() {
+                    let url = if !px.username.is_empty() || !px.password.is_empty() {
                         format!(
                             "socks5://{}:{}@{}:{}",
                             px.username, px.password, px.host, px.port
@@ -329,11 +337,27 @@ impl TelegramClientManager {
                     };
                     params.proxy_url = Some(url);
                 }
-                ProxyKind::Http | ProxyKind::Mtproto => {
-                    return Err(TeleFilesError::Proxy(format!(
-                        "{} proxy transport is not yet wired into grammers-mtsender; configure a SOCKS5 proxy for Telegram connections.",
-                        px.kind
-                    )));
+                ProxyKind::Http => {
+                    let bridge =
+                        crate::proxy_bridge::LocalSocksBridge::start(px.clone(), HashMap::new())
+                            .await?;
+                    params.proxy_url = Some(bridge.socks5_url());
+                    *self.proxy_bridge.lock().unwrap() = Some(bridge);
+                }
+                ProxyKind::Mtproto => {
+                    let mut dc_map = HashMap::new();
+                    if let Ok(guard) = self.session.data.lock() {
+                        for dc in guard.dc_options.values() {
+                            dc_map.insert(dc.ipv4.ip().to_string(), dc.id as i16);
+                            dc_map.insert(dc.ipv6.ip().to_string(), dc.id as i16);
+                        }
+                    }
+                    let bridge =
+                        crate::proxy_bridge::LocalSocksBridge::start(px.clone(), dc_map).await?;
+                    params.proxy_url = Some(bridge.socks5_url());
+                    params.transport =
+                        Box::new(|| Box::new(grammers_mtproto::transport::Abridged::new()));
+                    *self.proxy_bridge.lock().unwrap() = Some(bridge);
                 }
             }
         }
@@ -511,6 +535,9 @@ impl TelegramClientManager {
         let _ = self.session.save();
         if let Some(handle) = self.runner_abort.lock().unwrap().take() {
             handle.abort();
+        }
+        if let Some(bridge) = self.proxy_bridge.lock().unwrap().take() {
+            bridge.stop();
         }
     }
 }

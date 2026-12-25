@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v0.2.0)"
         required: false
 
 permissions:
@@ -18,7 +18,7 @@ env:
 
 jobs:
   build-linux:
-    name: Linux (.deb, .AppImage, .tar.gz)
+    name: Linux (.deb, .AppImage, .rpm, .tar.gz)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -29,7 +29,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libx11-dev libxcb1-dev libfontconfig-dev libfreetype-dev \
-            libxkbcommon-dev pkg-config fuse libfuse2 dpkg-dev curl
+            libdbus-1-dev libxkbcommon-dev libasound2-dev pkg-config fuse libfuse2 dpkg-dev curl
       - name: Build release binary
         run: cargo build --release --bin telefiles
       - name: Build Debian package (.deb)
@@ -51,38 +51,116 @@ jobs:
           ./packaging/linux/build-appimage.sh
           VERSION="$(grep '^version = ' Cargo.toml | head -n1 | cut -d'"' -f2)"
           cp target/appimage/TeleFiles-${VERSION}-x86_64.AppImage target/release-assets/
+      - name: Build RPM package (.rpm)
+        run: |
+          VERSION="$(grep '^version = ' Cargo.toml | head -n1 | cut -d'"' -f2)"
+          curl -fsSL https://github.com/goreleaser/nfpm/releases/download/v2.41.1/nfpm_2.41.1_Linux_x86_64.tar.gz | tar -xz -C /tmp nfpm
+          cat > /tmp/telefiles-nfpm.yaml <<EOF
+          name: "telefiles"
+          arch: "amd64"
+          platform: "linux"
+          version: "${VERSION}"
+          section: "utils"
+          priority: "optional"
+          maintainer: "RiFiT3 <https://github.com/RiFiT3/TeleFiles>"
+          description: "Fast native Rust desktop client for Telegram-backed files and Google Drive"
+          homepage: "https://github.com/RiFiT3/TeleFiles"
+          license: "MIT"
+          depends:
+            - alsa-lib
+          recommends:
+            - rclone
+            - fuse3
+            - ffmpeg
+            - vlc
+          contents:
+            - src: ./target/release/telefiles
+              dst: /usr/bin/telefiles
+              file_info:
+                mode: 0755
+            - src: ./packaging/linux/telefiles.desktop
+              dst: /usr/share/applications/telefiles.desktop
+            - src: ./assets/icons/telefiles-256.png
+              dst: /usr/share/icons/hicolor/256x256/apps/telefiles.png
+            - src: ./assets/icons/telefiles.svg
+              dst: /usr/share/icons/hicolor/scalable/apps/telefiles.svg
+            - src: ./LICENSE
+              dst: /usr/share/doc/telefiles/LICENSE
+            - src: ./THIRD-PARTY-NOTICES.md
+              dst: /usr/share/doc/telefiles/THIRD-PARTY-NOTICES.md
+          EOF
+          /tmp/nfpm package -f /tmp/telefiles-nfpm.yaml -p rpm -t "target/release-assets/telefiles-${VERSION}-1.x86_64.rpm"
       - uses: actions/upload-artifact@v4
         with:
           name: linux-assets
           path: |
             target/release-assets/*.deb
             target/release-assets/*.AppImage
+            target/release-assets/*.rpm
             target/release-assets/*.tar.gz
 
   build-macos:
-    name: macOS (.dmg, .app.zip)
+    name: macOS ${{ matrix.label }} (.dmg, .app.zip)
     runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch_name: arm64
+            label: Apple Silicon (arm64)
+          - target: x86_64-apple-darwin
+            arch_name: x86_64
+            label: Intel (x86_64)
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
       - name: Build release binary
-        run: cargo build --release --bin telefiles
-      - name: Package .app and .dmg
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: cargo build --release --target "${{ matrix.target }}" --bin telefiles
+      - name: Package, sign, and create .dmg
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           VERSION="$(grep '^version = ' Cargo.toml | head -n1 | cut -d'"' -f2)"
-          mkdir -p target/release-assets "target/macos/TeleFiles.app/Contents/MacOS" "target/macos/TeleFiles.app/Contents/Resources"
-          cp target/release/telefiles "target/macos/TeleFiles.app/Contents/MacOS/telefiles"
-          chmod +x "target/macos/TeleFiles.app/Contents/MacOS/telefiles"
-          cp packaging/macos/Info.plist "target/macos/TeleFiles.app/Contents/Info.plist"
-          cp assets/icons/telefiles.icns "target/macos/TeleFiles.app/Contents/Resources/telefiles.icns"
-          cp LICENSE THIRD-PARTY-NOTICES.md "target/macos/TeleFiles.app/Contents/Resources/"
-          hdiutil create -volname "TeleFiles" -srcfolder "target/macos/TeleFiles.app" -ov -format UDZO \
-            "target/release-assets/TeleFiles-${VERSION}-macos-$(uname -m).dmg"
-          (cd target/macos && zip -r "../release-assets/TeleFiles-${VERSION}-macos-$(uname -m).app.zip" TeleFiles.app)
+          ARCH="${{ matrix.arch_name }}"
+          APP="target/macos-${ARCH}/TeleFiles.app"
+          mkdir -p target/release-assets "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
+          cp "target/${{ matrix.target }}/release/telefiles" "${APP}/Contents/MacOS/telefiles"
+          chmod +x "${APP}/Contents/MacOS/telefiles"
+          sed "s/<string>0\.[0-9.]*<\/string>/<string>${VERSION}<\/string>/g" packaging/macos/Info.plist > "${APP}/Contents/Info.plist"
+          cp assets/icons/telefiles.icns "${APP}/Contents/Resources/telefiles.icns"
+          cp LICENSE THIRD-PARTY-NOTICES.md "${APP}/Contents/Resources/"
+
+          # Use Developer ID if configured via repo secrets, otherwise ad-hoc sign so Apple Silicon launches cleanly.
+          if [[ -n "${APPLE_SIGNING_IDENTITY}" ]]; then
+            codesign --force --deep --options runtime --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "${APP}"
+          else
+            codesign --force --deep --sign - "${APP}"
+          fi
+
+          DMG="target/release-assets/TeleFiles-${VERSION}-macos-${ARCH}.dmg"
+          hdiutil create -volname "TeleFiles" -srcfolder "${APP}" -ov -format UDZO "${DMG}"
+          if [[ -n "${APPLE_SIGNING_IDENTITY}" ]]; then
+            codesign --force --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "${DMG}"
+            if [[ -n "${APPLE_ID}" && -n "${APPLE_APP_PASSWORD}" && -n "${APPLE_TEAM_ID}" ]]; then
+              xcrun notarytool submit "${DMG}" --apple-id "${APPLE_ID}" --password "${APPLE_APP_PASSWORD}" --team-id "${APPLE_TEAM_ID}" --wait
+              xcrun stapler staple "${DMG}"
+            fi
+          fi
+          (cd "target/macos-${ARCH}" && zip -r "../release-assets/TeleFiles-${VERSION}-macos-${ARCH}.app.zip" TeleFiles.app)
       - uses: actions/upload-artifact@v4
         with:
-          name: macos-assets
+          name: macos-${{ matrix.arch_name }}-assets
           path: target/release-assets/*
 
   build-windows:
@@ -94,19 +172,40 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
         run: cargo build --release --bin telefiles
-      - name: Build Inno Setup installer and portable zip
+      - name: Build Inno Setup installer and portable zip (with optional Authenticode signing)
         shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
           New-Item -ItemType Directory -Force -Path target/release-assets, target/portable | Out-Null
+
+          $signtool = $null
+          $pfxPath = $null
+          if ($env:WINDOWS_CERT_PFX_BASE64 -and $env:WINDOWS_CERT_PASSWORD) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+            if ($signtool) {
+              & $signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD target/release/telefiles.exe
+            }
+          }
+
           Copy-Item target/release/telefiles.exe, LICENSE, THIRD-PARTY-NOTICES.md, README.md target/portable/
           Compress-Archive -Path target/portable/* -DestinationPath "target/release-assets/TeleFiles-$version-windows-x64-portable.zip" -Force
+
           if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
             choco install innosetup -y --no-progress
             $env:Path += ";C:\Program Files (x86)\Inno Setup 6"
           }
           iscc /DMyAppVersion="$version" packaging/windows/telefiles.iss
-          Copy-Item "target/installer/TeleFiles-Setup-$version.exe" target/release-assets/
+          $setupExe = "target/installer/TeleFiles-Setup-$version.exe"
+          if ($signtool -and $pfxPath) {
+            & $signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD $setupExe
+            Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+          }
+          Copy-Item $setupExe target/release-assets/
       - uses: actions/upload-artifact@v4
         with:
           name: windows-assets

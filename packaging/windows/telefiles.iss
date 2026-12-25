@@ -1,6 +1,8 @@
 ; Inno Setup script for TeleFiles (Windows 10/11 x64)
 #define MyAppName "TeleFiles"
-#define MyAppVersion "0.1.0"
+#ifndef MyAppVersion
+#define MyAppVersion "0.2.0"
+#endif
 #define MyAppPublisher "RiFiT3"
 #define MyAppURL "https://github.com/RiFiT3/TeleFiles"
 #define MyAppExeName "telefiles.exe"

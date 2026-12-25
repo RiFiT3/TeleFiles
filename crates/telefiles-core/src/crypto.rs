@@ -1206,6 +1206,11 @@ impl EncryptionKeyring {
     }
 }
 
+/// Computes lowercase hex SHA-256 digest of `data`.
+pub fn sha256_hex(data: &[u8]) -> String {
+    hex::encode(Sha256::digest(data))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -6,8 +6,8 @@ TeleFiles is a 4-crate Rust workspace with strict separation between domain logi
 flowchart TD
     UI["telefiles-app (Iced 0.14 + tiny-skia)"]
     CORE["telefiles-core (domain, crypto, index, sync, i18n)"]
-    PROV["telefiles-providers (Telegram MTProto, Google Drive API v3, Loopback WebDAV)"]
-    PLAT["telefiles-platform (rclone mounts, ffmpeg/ffprobe, VLC, previews, autostart)"]
+    PROV["telefiles-providers (Telegram MTProto, Google Drive API v3, OAuth loopback, Proxy bridge, WebDAV & StreamServer)"]
+    PLAT["telefiles-platform (rclone mounts, tool downloader, ffmpeg player/converter, CastV2/DLNA, previews, autostart)"]
 
     UI --> CORE
     UI --> PROV

@@ -29,6 +29,7 @@ grammers-client.workspace = true
 grammers-mtsender.workspace = true
 grammers-session.workspace = true
 grammers-tl-types.workspace = true
+grammers-mtproto.workspace = true
 tokio-socks.workspace = true
 
 [dev-dependencies]

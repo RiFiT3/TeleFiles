@@ -118,6 +118,33 @@ pub struct TeleFilesState {
     pub active_webdavs: HashMap<String, telefiles_providers::LoopbackWebDav>,
     pub mount_driver_error: Option<String>,
     pub rclone_found: Option<PathBuf>,
+    pub rclone_downloading: bool,
+
+    // Embedded native player & loopback stream server
+    pub loopback_stream: Option<Arc<telefiles_providers::StreamServer>>,
+    pub player: Option<telefiles_platform::EmbeddedPlayer>,
+    pub player_frame: Option<iced::widget::image::Handle>,
+    pub player_volume_pct: u32,
+    pub player_muted: bool,
+    pub player_speed: f32,
+    pub player_sub_cues: Vec<telefiles_core::subtitles::SubtitleCue>,
+    pub player_sub_enabled: bool,
+    pub player_sub_label: String,
+    pub player_stream_token: Option<String>,
+    pub media_compat_hint: Option<(String, telefiles_platform::CastCompatReport)>,
+
+    // Video conversion to MP4 (H.264 + AAC)
+    pub convert_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub convert_progress: Arc<Mutex<Option<(String, f32)>>>,
+
+    // Chromecast & DLNA/UPnP TV casting
+    pub cast_devices: Vec<telefiles_platform::CastDevice>,
+    pub cast_scanning: bool,
+    pub cast_stream: Option<Arc<telefiles_providers::StreamServer>>,
+    pub cast_stream_token: Option<String>,
+    pub cast_session: Option<telefiles_platform::ActiveCastSession>,
+    pub cast_status: Option<telefiles_platform::CastPlaybackState>,
+    pub cast_subs_enabled: bool,
 
     // Telegram login form
     pub tg_api_id_input: String,
@@ -136,9 +163,12 @@ pub struct TeleFilesState {
     pub gd_oauth_url: Option<String>,
     pub gd_oauth_code_input: String,
     pub gd_pending_pkce: Option<(PkceChallenge, String)>,
+    pub gd_oauth_cancel: Option<watch::Sender<bool>>,
 
     // Proxy & rate limit drafts
     pub proxy_draft: ProxyDraft,
+    pub proxy_probe_results: HashMap<String, (telefiles_providers::ProxyProbeStatus, u64, String)>,
+    pub proxy_probing: HashSet<String>,
     pub rate_interval_input: String,
     pub rate_burst_input: String,
     pub rate_workers_input: String,
@@ -278,6 +308,27 @@ impl TeleFilesState {
             active_webdavs: HashMap::new(),
             mount_driver_error,
             rclone_found,
+            rclone_downloading: false,
+            loopback_stream: None,
+            player: None,
+            player_frame: None,
+            player_volume_pct: 85,
+            player_muted: false,
+            player_speed: 1.0,
+            player_sub_cues: Vec::new(),
+            player_sub_enabled: true,
+            player_sub_label: String::new(),
+            player_stream_token: None,
+            media_compat_hint: None,
+            convert_cancel: None,
+            convert_progress: Arc::new(Mutex::new(None)),
+            cast_devices: Vec::new(),
+            cast_scanning: false,
+            cast_stream: None,
+            cast_stream_token: None,
+            cast_session: None,
+            cast_status: None,
+            cast_subs_enabled: true,
             tg_api_id_input,
             tg_api_hash_input,
             tg_phone_input: String::new(),
@@ -292,7 +343,10 @@ impl TeleFilesState {
             gd_oauth_url: None,
             gd_oauth_code_input: String::new(),
             gd_pending_pkce: None,
+            gd_oauth_cancel: None,
             proxy_draft: ProxyDraft::default(),
+            proxy_probe_results: HashMap::new(),
+            proxy_probing: HashSet::new(),
             rate_interval_input,
             rate_burst_input,
             rate_workers_input,
@@ -571,6 +625,52 @@ impl TeleFilesState {
         self.thumb_inflight.clear();
         self.thumb_failed.clear();
         self.bump_thumb_generation();
+    }
+
+    pub fn stop_player(&mut self) {
+        if let Some(p) = self.player.take() {
+            p.stop();
+        }
+        if let (Some(srv), Some(tok)) = (&self.loopback_stream, self.player_stream_token.take()) {
+            srv.unregister(&tok);
+        }
+        self.player_frame = None;
+        self.player_sub_cues.clear();
+        self.player_sub_label.clear();
+        self.media_compat_hint = None;
+    }
+
+    pub fn stop_cast(&mut self) {
+        if let Some(sess) = self.cast_session.take() {
+            sess.stop();
+        }
+        if let (Some(srv), Some(tok)) = (&self.cast_stream, self.cast_stream_token.take()) {
+            srv.unregister(&tok);
+        }
+        self.cast_stream = None;
+        self.cast_status = None;
+    }
+
+    pub fn active_subtitle_text(&self) -> Option<String> {
+        if !self.player_sub_enabled || self.player_sub_cues.is_empty() {
+            return None;
+        }
+        let pos = self.player.as_ref()?.shared.pos_ms() as i64;
+        let lines: Vec<&str> = self
+            .player_sub_cues
+            .iter()
+            .filter(|c| pos >= c.start_ms && pos <= c.end_ms)
+            .map(|c| c.text.as_str())
+            .collect();
+        if lines.is_empty() {
+            None
+        } else {
+            Some(lines.join("\n"))
+        }
+    }
+
+    pub fn is_converting(&self) -> bool {
+        self.convert_cancel.is_some()
     }
 }
 
