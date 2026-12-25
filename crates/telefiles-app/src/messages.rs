@@ -1,0 +1,386 @@
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use telefiles_core::config::{SortField, ThemePreference, ViewMode};
+use telefiles_core::i18n::Language;
+use telefiles_core::index::{DriveKind, IndexNode};
+use telefiles_core::proxy::{ProxyKind, ProxyServer};
+use telefiles_core::sync::{SyncMode, SyncPlan};
+use telefiles_core::transfers::ConflictStrategy;
+use telefiles_platform::MediaCapabilities;
+use telefiles_providers::{DriveDescriptor, ProviderStatus, TelegramChannelInfo};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveSection {
+    Drive,
+    Favorites,
+    Offline,
+    Trash,
+    Transfers,
+    Sync,
+    Encryption,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    Accounts,
+    Mounts,
+    Cache,
+    Proxy,
+    RateLimits,
+    General,
+    About,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransfersTab {
+    Active,
+    History,
+    PendingMounts,
+}
+
+#[derive(Debug, Clone)]
+pub enum ModalState {
+    None,
+    NewFolder {
+        name: String,
+    },
+    Rename {
+        path: String,
+        name: String,
+    },
+    ConfirmTrash {
+        path: String,
+        name: String,
+    },
+    ConfirmPermanentDelete {
+        path: String,
+        name: String,
+    },
+    ConfirmForgetKey,
+    ConfirmClearOffline,
+    NewTelegramDrive {
+        name: String,
+    },
+    Conflict {
+        local_path: PathBuf,
+        remote_dir: String,
+        file_name: String,
+    },
+    ImportKeyBackup {
+        file_path: PathBuf,
+        passphrase: String,
+        is_drive_key: bool,
+    },
+    ExportKeyBackup {
+        passphrase: String,
+        hint: String,
+        is_drive_key: bool,
+    },
+    SubtitleViewer {
+        name: String,
+        cue_count: usize,
+        preview_vtt: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    // Lifecycle & background results
+    WindowEvent(iced::Event),
+    DismissBanner,
+    PeriodicTick,
+    SyncCurrentDrive {
+        full: bool,
+    },
+    SyncCompleted {
+        drive_id: String,
+        result: Result<usize, String>,
+    },
+    CapabilitiesLoaded(MediaCapabilities),
+
+    // Navigation & views
+    SelectSection(ActiveSection),
+    SelectDrive(String),
+    NavigateTo(String),
+    NavigateUp,
+    NavigateBack,
+    ToggleInspector,
+    SetViewMode(ViewMode),
+    SetSortField(SortField),
+    ToggleSortOrder,
+    SearchChanged(String),
+    SelectItem(Option<String>),
+    OpenItem(IndexNode),
+    ToggleTheme,
+
+    // File operations
+    PickUploadFiles,
+    FilesDropped(Vec<PathBuf>),
+    StartUpload {
+        local_path: PathBuf,
+        remote_dir: String,
+        file_name: String,
+        conflict: ConflictStrategy,
+    },
+    UploadFinished {
+        id: String,
+        result: Result<IndexNode, String>,
+    },
+    DownloadSelected(IndexNode),
+    DownloadFinished {
+        id: String,
+        result: Result<PathBuf, String>,
+    },
+    ToggleFavorite(IndexNode),
+    ToggleOffline(IndexNode),
+    OpenNewFolderModal,
+    OpenRenameModal(IndexNode),
+    OpenTrashConfirm(IndexNode),
+    OpenPermanentDeleteConfirm(IndexNode),
+    RestoreItem(IndexNode),
+    ModalInputChanged(String),
+    ModalSecondaryInputChanged(String),
+    ModalClose,
+    ModalSubmit,
+    ResolveConflict(ConflictStrategy),
+    ProviderOpFinished {
+        message: Result<String, String>,
+        refresh: bool,
+    },
+    OpenExternalUrl(String),
+    OpenInVlc(IndexNode),
+
+    // Transfers
+    SetTransfersTab(TransfersTab),
+    CancelTransfer(String),
+    RetryTransfer(String),
+    ClearFinishedHistory,
+    ClearAllHistory,
+    DiscardPendingRclone,
+
+    // Folder Sync
+    SyncPickLocalFolder,
+    SyncNameChanged(String),
+    SyncRemoteDirChanged(String),
+    SyncModeSelected(SyncMode),
+    SyncExclusionsChanged(String),
+    SyncAddPair,
+    SyncRemovePair(String),
+    SyncPreviewPair(String),
+    SyncToggleDeleteConfirm(bool),
+    SyncExecutePair(String),
+    SyncRunFinished(Result<String, String>),
+
+    // Encryption
+    GenerateSharedKey,
+    GenerateDriveKey,
+    OpenExportKeyModal {
+        is_drive_key: bool,
+    },
+    PickImportKeyBackup {
+        is_drive_key: bool,
+    },
+    ToggleDriveEncryption(bool),
+    GenerateRecoveryCode,
+    GenerateKeyRequest,
+    OpenForgetKeyModal,
+    ConfirmForgetKey,
+    ForgetRetiredKey(String),
+
+    // Settings
+    SetSettingsTab(SettingsTab),
+    SetLanguage(Language),
+    SetThemePreference(ThemePreference),
+    ToggleAutostart(bool),
+    VlcPathChanged(String),
+    SaveGeneralSettings,
+    RunTeldraMigration,
+    RollbackLastMigration,
+
+    // Telegram setup
+    TgApiIdChanged(String),
+    TgApiHashChanged(String),
+    TgPhoneChanged(String),
+    TgCodeChanged(String),
+    TgPasswordChanged(String),
+    TgConnect,
+    TgConnected(Result<bool, String>),
+    TgRequestQr,
+    TgQrReady(Result<String, String>),
+    TgSendPhoneCode,
+    TgPhoneCodeSent(Result<(), String>),
+    TgSubmitCode,
+    TgCodeVerified(Result<bool, String>),
+    TgSubmit2fa,
+    Tg2faVerified(Result<(), String>),
+    TgRefreshChannels,
+    TgChannelsLoaded(Result<Vec<TelegramChannelInfo>, String>),
+    OpenNewTelegramDriveModal,
+    TgCreateDriveDone(Result<TelegramChannelInfo, String>),
+    TgDisconnect,
+
+    // Google Drive setup
+    GdClientIdChanged(String),
+    GdClientSecretChanged(String),
+    GdSaveCredentials,
+    GdStartOAuth,
+    GdOAuthCodeChanged(String),
+    GdExchangeCode,
+    GdOAuthFinished(Result<(), String>),
+    GdDisconnect,
+    GdImportRclonePath,
+
+    // Mounts
+    MountPointChanged(String, String),
+    MountDrive(String),
+    MountReady {
+        drive_id: String,
+        label: String,
+        mount_point: String,
+        result: Result<MountHandles, String>,
+    },
+    UnmountDrive(String),
+    CleanupOrphanMounts,
+
+    // Cache
+    CacheMaxSizeChanged(String),
+    CacheMaxAgeChanged(String),
+    CacheThumbLimitChanged(u64),
+    ClearReadCache,
+    ClearThumbnails,
+    OpenClearOfflineModal,
+    ConfirmClearOffline,
+    CleanTempOrphans,
+
+    // Proxy
+    ProxyLinkInputChanged(String),
+    ParseAndAddProxyLink,
+    ProxyNameChanged(String),
+    ProxyHostChanged(String),
+    ProxyPortChanged(String),
+    ProxyKindChanged(ProxyKind),
+    ProxyUserChanged(String),
+    ProxyPassChanged(String),
+    ProxySecretChanged(String),
+    AddManualProxy,
+    ToggleProxyEnabled(bool),
+    SelectActiveProxy(String),
+    DeleteProxy(String),
+
+    // Rate limits
+    RateIntervalChanged(String),
+    RateBurstChanged(String),
+    RateWorkersChanged(String),
+    BgPollSecsChanged(String),
+    MaxConcurrentChanged(String),
+    SaveRateLimits,
+}
+
+/// Snapshot metadata for drives shown in sidebar.
+#[derive(Debug, Clone)]
+pub struct DriveListEntry {
+    pub descriptor: DriveDescriptor,
+    pub status: ProviderStatus,
+    pub kind: DriveKind,
+    pub file_count: usize,
+    pub total_bytes: u64,
+}
+
+/// Draft proxy form state.
+#[derive(Debug, Clone)]
+pub struct ProxyDraft {
+    pub link_input: String,
+    pub name: String,
+    pub host: String,
+    pub port: String,
+    pub kind: ProxyKind,
+    pub user: String,
+    pub pass: String,
+    pub secret: String,
+}
+
+impl Default for ProxyDraft {
+    fn default() -> Self {
+        Self {
+            link_input: String::new(),
+            name: String::new(),
+            host: String::new(),
+            port: "1080".into(),
+            kind: ProxyKind::Socks5,
+            user: String::new(),
+            pass: String::new(),
+            secret: String::new(),
+        }
+    }
+}
+
+impl ProxyDraft {
+    pub fn build_server(&self) -> Result<ProxyServer, String> {
+        let port: u16 = self
+            .port
+            .trim()
+            .parse()
+            .map_err(|_| "Port must be a number between 1 and 65535.".to_string())?;
+        ProxyServer {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: self.name.trim().to_string(),
+            kind: self.kind,
+            host: self.host.trim().to_string(),
+            port,
+            username: self.user.trim().to_string(),
+            password: self.pass.clone(),
+            secret: self.secret.trim().to_string(),
+        }
+        .validate()
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// Preview state for a pending sync operation.
+#[derive(Debug, Clone)]
+pub struct SyncPreviewState {
+    pub pair_id: String,
+    pub plan: SyncPlan,
+    pub confirm_large_delete: bool,
+    pub warnings: Vec<String>,
+}
+
+/// One-shot transfer slot so async mount tasks can hand live handles into Iced state.
+#[derive(Clone)]
+pub struct MountHandles {
+    inner: Arc<
+        Mutex<
+            Option<(
+                telefiles_providers::LoopbackWebDav,
+                telefiles_platform::ManagedMount,
+            )>,
+        >,
+    >,
+}
+
+impl MountHandles {
+    pub fn new(
+        webdav: telefiles_providers::LoopbackWebDav,
+        mount: telefiles_platform::ManagedMount,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Some((webdav, mount)))),
+        }
+    }
+
+    pub fn take(
+        &self,
+    ) -> Option<(
+        telefiles_providers::LoopbackWebDav,
+        telefiles_platform::ManagedMount,
+    )> {
+        self.inner.lock().ok().and_then(|mut g| g.take())
+    }
+}
+
+impl std::fmt::Debug for MountHandles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MountHandles(..)")
+    }
+}

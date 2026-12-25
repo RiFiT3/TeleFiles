@@ -1,0 +1,14 @@
+/target
+**/*.rs.bk
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+*.env
+*.session
+*.keybackup
+rclone*.conf
+gdrive*.json
+cifra.json
+*.tmp
+docs/benchmarks-local/

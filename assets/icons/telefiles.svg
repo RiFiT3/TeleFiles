@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="TeleFiles icon">
+  <defs>
+    <linearGradient id="tf-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2575FC"/>
+      <stop offset="100%" stop-color="#0D47A1"/>
+    </linearGradient>
+    <linearGradient id="tf-folder-back" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#D9E8FF"/>
+      <stop offset="100%" stop-color="#B9D4FF"/>
+    </linearGradient>
+    <linearGradient id="tf-sheet" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F1F6FF"/>
+    </linearGradient>
+    <linearGradient id="tf-orange" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F48442"/>
+      <stop offset="100%" stop-color="#C94A1E"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded blue app icon base -->
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#tf-bg)"/>
+  <!-- Subtle inner border highlight -->
+  <rect x="12" y="12" width="232" height="232" rx="50" fill="none" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="2"/>
+  <!-- Folder back tab silhouette -->
+  <path d="M44 74 C44 63.5 52.5 55 63 55 L103 55 C109 55 114.6 58 118 63 L125 73 L193 73 C203.5 73 212 81.5 212 92 L212 184 C212 194.5 203.5 203 193 203 L63 203 C52.5 203 44 194.5 44 184 Z" fill="url(#tf-folder-back)"/>
+  <!-- Stacked inner file sheet -->
+  <path d="M64 84 C64 78.5 68.5 74 74 74 L164 74 L190 100 L190 176 L64 176 Z" fill="#FFFFFF" fill-opacity="0.96"/>
+  <path d="M164 74 L164 100 L190 100 Z" fill="#CFE2FF"/>
+  <!-- Front clean folder pocket -->
+  <rect x="44" y="102" width="168" height="101" rx="20" fill="url(#tf-sheet)"/>
+  <!-- Minimal file content lines -->
+  <rect x="66" y="128" width="54" height="9" rx="4.5" fill="#BBD5FA"/>
+  <rect x="66" y="147" width="38" height="9" rx="4.5" fill="#D4E5FC"/>
+  <!-- Original rust-orange angular clasp/bridge emblem (not a gear or paper plane) -->
+  <path d="M144 121 L188 121 C193 121 196 125 196 130 L196 135 L167 135 L167 148 L188 148 L188 161 L167 161 L167 183 L152 183 L152 135 L136 135 L136 129 C136 124.5 139.5 121 144 121 Z" fill="url(#tf-orange)"/>
+  <circle cx="185" cy="176" r="7" fill="#E05A2B"/>
+</svg>

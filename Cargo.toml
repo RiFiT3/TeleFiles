@@ -1,0 +1,85 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/telefiles-core",
+    "crates/telefiles-providers",
+    "crates/telefiles-platform",
+    "crates/telefiles-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["RiFiT3", "TeleFiles Contributors"]
+repository = "https://github.com/RiFiT3/TeleFiles"
+description = "Fast, lightweight native Rust desktop client for Telegram-backed files and Google Drive"
+
+[workspace.dependencies]
+# Async runtime & serialization
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "net", "process", "signal"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+directories = "6"
+base64 = "0.22"
+hex = "0.4"
+url = "2"
+regex = "1"
+encoding_rs = "0.8"
+bytes = "1"
+futures = "0.3"
+async-trait = "0.1"
+
+# Cryptography (TeleDrive TDE1 / tde1: / tdk1: / TDKB v1+v2 / TDFS / P-256 ECDH)
+aes = "0.8"
+aes-gcm = "0.10"
+ctr = "0.9"
+pbkdf2 = { version = "0.12", features = ["hmac"] }
+hmac = "0.12"
+sha2 = "0.10"
+sha1 = "0.10"
+p256 = { version = "0.13", features = ["ecdh"] }
+rand = "0.8"
+zeroize = { version = "1", features = ["derive"] }
+subtle = "2"
+
+# Local database & config
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# Networking & providers
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "multipart"] }
+grammers-client = "0.12"
+grammers-mtsender = { version = "0.12", features = ["proxy"] }
+grammers-session = { version = "0.12", default-features = false, features = ["serde"] }
+grammers-tl-types = "0.12"
+tokio-socks = "0.5"
+
+# Secure credential storage (pure Rust zbus on Linux, native Keychain/Credential Manager on macOS/Windows)
+keyring = "4"
+
+# Native UI & OS integration
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "svg", "image", "qr_code", "crisp", "x11", "wayland", "linux-theme-detection", "web-colors", "advanced"] }
+rfd = "0.18"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+quick-xml = "0.37"
+
+# Dev/testing
+tempfile = "3"
+
+# Internal crates
+telefiles-core = { path = "crates/telefiles-core" }
+telefiles-providers = { path = "crates/telefiles-providers" }
+telefiles-platform = { path = "crates/telefiles-platform" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

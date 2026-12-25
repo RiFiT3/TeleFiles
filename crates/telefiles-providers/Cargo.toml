@@ -1,0 +1,35 @@
+[package]
+name = "telefiles-providers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Storage providers for TeleFiles: Telegram MTProto (grammers), Google Drive API v3, and deterministic mocks"
+
+[dependencies]
+telefiles-core.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+base64.workspace = true
+hex.workspace = true
+url.workspace = true
+bytes.workspace = true
+async-trait.workspace = true
+reqwest.workspace = true
+aes.workspace = true
+ctr.workspace = true
+rand.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+grammers-client.workspace = true
+grammers-mtsender.workspace = true
+grammers-session.workspace = true
+grammers-tl-types.workspace = true
+tokio-socks.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

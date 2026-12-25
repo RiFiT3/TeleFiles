@@ -1,0 +1,497 @@
+use crate::messages::{
+    ActiveSection, DriveListEntry, ModalState, ProxyDraft, SettingsTab, SyncPreviewState,
+    TransfersTab,
+};
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use telefiles_core::cache::{CacheStats, PendingRcloneUpload, cache_stats};
+use telefiles_core::config::{
+    AppConfig, AppPaths, SortField, SortOrder, ThemePreference, ViewMode,
+};
+use telefiles_core::crypto::EncryptionKeyring;
+use telefiles_core::index::{DriveKind, IndexNode, IndexStore, NodeKind, SqliteIndexCache};
+use telefiles_core::keyring_store::{SecretBackendKind, SecretStore, slots};
+use telefiles_core::migration::detect_teldra_data_dir;
+use telefiles_core::offline::OfflineIndex;
+use telefiles_core::sync::{SyncMode, SyncStateFile};
+use telefiles_core::transfers::{PendingQueueSnapshot, TransferHistory, TransferItem};
+use telefiles_platform::{MediaCapabilities, is_autostart_enabled};
+use telefiles_providers::{
+    GoogleDriveProvider, PkceChallenge, ProviderState, ProviderStatus, StorageProvider,
+    TelegramChannelInfo, TelegramClientManager, TelegramDriveProvider,
+};
+use tokio::sync::watch;
+
+pub struct StatusBanner {
+    pub text: String,
+    pub is_error: bool,
+}
+
+pub struct TeleFilesState {
+    pub paths: AppPaths,
+    pub config: AppConfig,
+    pub secret_backend: SecretBackendKind,
+    pub keyring: Arc<Mutex<EncryptionKeyring>>,
+    pub sqlite: Option<SqliteIndexCache>,
+    pub tg_manager: Arc<TelegramClientManager>,
+    pub gdrive: Arc<GoogleDriveProvider>,
+    pub tg_providers: BTreeMap<String, Arc<TelegramDriveProvider>>,
+    pub tg_channels: Vec<TelegramChannelInfo>,
+
+    pub indices: BTreeMap<String, IndexStore>,
+    pub drives: Vec<DriveListEntry>,
+    pub active_section: ActiveSection,
+    pub active_drive_id: String,
+    pub current_path: String,
+    pub nav_history: Vec<(String, String)>,
+    pub selected_path: Option<String>,
+    pub search_query: String,
+    pub dragging_files: bool,
+    pub loading_drives: HashMap<String, bool>,
+
+    pub modal: ModalState,
+    pub banner: Option<StatusBanner>,
+
+    // Transfers & history
+    pub transfers_tab: TransfersTab,
+    pub transfers: Vec<TransferItem>,
+    pub transfer_cancels: HashMap<String, watch::Sender<bool>>,
+    pub history: TransferHistory,
+    pub pending_rclone: Vec<PendingRcloneUpload>,
+
+    // Offline index
+    pub offline: OfflineIndex,
+
+    // Folder sync
+    pub sync_state: SyncStateFile,
+    pub sync_draft_name: String,
+    pub sync_draft_local: String,
+    pub sync_draft_remote: String,
+    pub sync_draft_mode: SyncMode,
+    pub sync_draft_exclusions: String,
+    pub sync_preview: Option<SyncPreviewState>,
+    pub sync_running: bool,
+
+    // Encryption UI state
+    pub last_recovery_code: Option<String>,
+    pub last_keyreq_code: Option<String>,
+    pub last_keyreq_msg: Option<String>,
+
+    // Settings UI state
+    pub settings_tab: SettingsTab,
+    pub cache_stats: CacheStats,
+    pub capabilities: MediaCapabilities,
+    pub autostart_enabled: bool,
+    pub teldra_detected: Option<PathBuf>,
+    pub last_backup_dir: Option<PathBuf>,
+    pub mount_drafts: HashMap<String, String>,
+    pub active_mounts: HashMap<String, telefiles_platform::ManagedMount>,
+    pub active_webdavs: HashMap<String, telefiles_providers::LoopbackWebDav>,
+    pub mount_driver_error: Option<String>,
+    pub rclone_found: Option<PathBuf>,
+
+    // Telegram login form
+    pub tg_api_id_input: String,
+    pub tg_api_hash_input: String,
+    pub tg_phone_input: String,
+    pub tg_code_input: String,
+    pub tg_password_input: String,
+    pub tg_awaiting_2fa: bool,
+    pub tg_connected: bool,
+    pub tg_qr_data: Option<iced::widget::qr_code::Data>,
+    pub tg_qr_url: Option<String>,
+
+    // Google Drive login form
+    pub gd_client_id_input: String,
+    pub gd_client_secret_input: String,
+    pub gd_oauth_url: Option<String>,
+    pub gd_oauth_code_input: String,
+    pub gd_pending_pkce: Option<(PkceChallenge, String)>,
+
+    // Proxy & rate limit drafts
+    pub proxy_draft: ProxyDraft,
+    pub rate_interval_input: String,
+    pub rate_burst_input: String,
+    pub rate_workers_input: String,
+    pub bg_poll_input: String,
+    pub max_concurrent_input: String,
+}
+
+impl TeleFilesState {
+    /// Fast startup loader: reads config and compact local SQLite index ONLY.
+    /// Zero network calls, zero full-disk scans, zero thumbnail generation before window opens.
+    pub fn bootstrap(paths: AppPaths, config: AppConfig) -> Self {
+        let _ = paths.ensure_dirs();
+        let secrets = Arc::new(SecretStore::new(&paths.data_dir));
+        let secret_backend = secrets.backend_kind();
+        let keyring = Arc::new(Mutex::new(EncryptionKeyring::load(&paths.data_dir)));
+        let sqlite = SqliteIndexCache::open(&paths.data_dir).ok();
+        let tg_manager = Arc::new(TelegramClientManager::new(
+            &paths.data_dir,
+            Arc::clone(&secrets),
+            config.rate,
+        ));
+        let gdrive = Arc::new(GoogleDriveProvider::new(
+            &paths.data_dir,
+            Arc::clone(&secrets),
+        ));
+
+        // Load compact local cached indices immediately
+        let mut indices = sqlite
+            .as_ref()
+            .and_then(|db| db.load_all().ok())
+            .unwrap_or_default();
+
+        // Ensure Google Drive always has an entry in the drive list so users can browse/connect it.
+        indices
+            .entry("gdrive".to_string())
+            .or_insert_with(|| IndexStore::new("gdrive"));
+
+        let offline = OfflineIndex::load(&paths.data_dir);
+        let history = TransferHistory::load(&paths.data_dir);
+        let pending_snap = PendingQueueSnapshot::load(&paths.data_dir);
+        let sync_state = SyncStateFile::load(&paths.data_dir);
+        let cstats = cache_stats(&paths.data_dir, &config.cache);
+        let capabilities = MediaCapabilities {
+            ffmpeg: None,
+            ffprobe: None,
+            vlc: None,
+        };
+        let tg_api_id_input = config
+            .telegram
+            .api_id
+            .map(|id| id.to_string())
+            .unwrap_or_default();
+        let tg_api_hash_input = secrets
+            .get(slots::TELEGRAM_API_HASH)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let gd_client_id_input = secrets
+            .get(slots::GDRIVE_CLIENT_ID)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let gd_client_secret_input = secrets
+            .get(slots::GDRIVE_CLIENT_SECRET)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+
+        let rate_interval_input = config.rate.interval_ms.to_string();
+        let rate_burst_input = config.rate.burst.to_string();
+        let rate_workers_input = config.rate.workers.to_string();
+        let bg_poll_input = config.background_poll_secs.to_string();
+        let max_concurrent_input = config.max_concurrent_transfers.to_string();
+
+        let teldra_detected = detect_teldra_data_dir();
+        let rclone_found = None;
+        let mount_driver_error = None;
+        let autostart_enabled = is_autostart_enabled();
+
+        let mut state = Self {
+            paths,
+            config,
+            secret_backend,
+            keyring,
+            sqlite,
+            tg_manager,
+            gdrive,
+            tg_providers: BTreeMap::new(),
+            tg_channels: Vec::new(),
+            indices,
+            drives: Vec::new(),
+            active_section: ActiveSection::Drive,
+            active_drive_id: "gdrive".to_string(),
+            current_path: "/".to_string(),
+            nav_history: Vec::new(),
+            selected_path: None,
+            search_query: String::new(),
+            dragging_files: false,
+            loading_drives: HashMap::new(),
+            modal: ModalState::None,
+            banner: None,
+            transfers_tab: TransfersTab::Active,
+            transfers: pending_snap.items,
+            transfer_cancels: HashMap::new(),
+            history,
+            pending_rclone: Vec::new(),
+            offline,
+            sync_state,
+            sync_draft_name: String::new(),
+            sync_draft_local: String::new(),
+            sync_draft_remote: "/Backup".to_string(),
+            sync_draft_mode: SyncMode::Update,
+            sync_draft_exclusions: telefiles_core::sync::DEFAULT_EXCLUSIONS.join(", "),
+            sync_preview: None,
+            sync_running: false,
+            last_recovery_code: None,
+            last_keyreq_code: None,
+            last_keyreq_msg: None,
+            settings_tab: SettingsTab::Accounts,
+            cache_stats: cstats,
+            capabilities,
+            autostart_enabled,
+            teldra_detected,
+            last_backup_dir: None,
+            mount_drafts: HashMap::new(),
+            active_mounts: HashMap::new(),
+            active_webdavs: HashMap::new(),
+            mount_driver_error,
+            rclone_found,
+            tg_api_id_input,
+            tg_api_hash_input,
+            tg_phone_input: String::new(),
+            tg_code_input: String::new(),
+            tg_password_input: String::new(),
+            tg_awaiting_2fa: false,
+            tg_connected: false,
+            tg_qr_data: None,
+            tg_qr_url: None,
+            gd_client_id_input,
+            gd_client_secret_input,
+            gd_oauth_url: None,
+            gd_oauth_code_input: String::new(),
+            gd_pending_pkce: None,
+            proxy_draft: ProxyDraft::default(),
+            rate_interval_input,
+            rate_burst_input,
+            rate_workers_input,
+            bg_poll_input,
+            max_concurrent_input,
+        };
+        state.rebuild_drive_entries();
+        if let Some(first) = state.drives.first() {
+            state.active_drive_id = first.descriptor.id.clone();
+        }
+        state
+    }
+
+    pub fn is_dark_theme(&self) -> bool {
+        matches!(self.config.theme, ThemePreference::Dark)
+    }
+
+    pub fn palette(&self) -> crate::theme::Palette {
+        crate::theme::Palette::from_dark(self.is_dark_theme())
+    }
+
+    pub fn save_config(&mut self) {
+        if let Err(e) = self.config.save(&self.paths.data_dir) {
+            self.set_error(e.to_string());
+        }
+    }
+
+    pub fn set_info(&mut self, text: impl Into<String>) {
+        self.banner = Some(StatusBanner {
+            text: text.into(),
+            is_error: false,
+        });
+    }
+
+    pub fn set_error(&mut self, text: impl Into<String>) {
+        self.banner = Some(StatusBanner {
+            text: text.into(),
+            is_error: true,
+        });
+    }
+
+    pub fn persist_queue(&self) {
+        let snap = PendingQueueSnapshot {
+            items: self.transfers.clone(),
+        };
+        let _ = snap.save(&self.paths.data_dir);
+    }
+
+    pub fn rebuild_drive_entries(&mut self) {
+        let mut entries = Vec::new();
+        for (id, prov) in &self.tg_providers {
+            let stats = self
+                .indices
+                .get(id)
+                .map(IndexStore::stats)
+                .unwrap_or_default();
+            entries.push(DriveListEntry {
+                descriptor: prov.descriptor(),
+                status: prov.status(),
+                kind: DriveKind::Telegram,
+                file_count: stats.files,
+                total_bytes: stats.bytes,
+            });
+        }
+        // If no Telegram channels loaded yet, still show cached tg-* drives from SQLite.
+        if self.tg_providers.is_empty() {
+            let labels: HashMap<String, String> = self
+                .sqlite
+                .as_ref()
+                .and_then(|db| db.list_drives().ok())
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(|(id, _, label, _)| (id, label))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (id, store) in &self.indices {
+                if id.starts_with("tg-") {
+                    let stats = store.stats();
+                    let label = labels
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| format!("Telegram ({})", id.trim_start_matches("tg-")));
+                    entries.push(DriveListEntry {
+                        descriptor: telefiles_providers::DriveDescriptor {
+                            id: id.clone(),
+                            kind: DriveKind::Telegram,
+                            label,
+                            subtitle: "Cached index (offline)".into(),
+                            encrypted_default: self
+                                .keyring
+                                .lock()
+                                .unwrap()
+                                .encrypt_uploads_enabled(id),
+                            connected: false,
+                            compatible_teledrive: true,
+                        },
+                        status: ProviderStatus {
+                            state: ProviderState::Disconnected,
+                            message: "Connect Telegram to sync".into(),
+                            account_label: String::new(),
+                            quota_used: None,
+                            quota_total: None,
+                        },
+                        kind: DriveKind::Telegram,
+                        file_count: stats.files,
+                        total_bytes: stats.bytes,
+                    });
+                }
+            }
+        }
+        let gd_stats = self
+            .indices
+            .get("gdrive")
+            .map(IndexStore::stats)
+            .unwrap_or_default();
+        entries.push(DriveListEntry {
+            descriptor: self.gdrive.descriptor(),
+            status: self.gdrive.status(),
+            kind: DriveKind::GoogleDrive,
+            file_count: gd_stats.files,
+            total_bytes: gd_stats.bytes,
+        });
+        self.drives = entries;
+    }
+
+    pub fn active_drive_entry(&self) -> Option<&DriveListEntry> {
+        self.drives
+            .iter()
+            .find(|d| d.descriptor.id == self.active_drive_id)
+    }
+
+    pub fn active_index(&self) -> Option<&IndexStore> {
+        self.indices.get(&self.active_drive_id)
+    }
+
+    pub fn visible_nodes(&self) -> Vec<IndexNode> {
+        let mut nodes: Vec<IndexNode> = match self.active_section {
+            ActiveSection::Drive => {
+                let Some(idx) = self.active_index() else {
+                    return Vec::new();
+                };
+                if !self.search_query.trim().is_empty() {
+                    idx.search(&self.search_query, 500)
+                        .into_iter()
+                        .cloned()
+                        .collect()
+                } else {
+                    idx.list(&self.current_path).into_iter().cloned().collect()
+                }
+            }
+            ActiveSection::Favorites => self
+                .indices
+                .values()
+                .flat_map(|idx| idx.list_favorites())
+                .cloned()
+                .collect(),
+            ActiveSection::Offline => self
+                .indices
+                .iter()
+                .flat_map(|(did, idx)| {
+                    idx.all_nodes()
+                        .filter(|n| {
+                            n.path != "/" && !n.is_trashed() && self.offline.is_marked(did, &n.path)
+                        })
+                        .cloned()
+                })
+                .collect(),
+            ActiveSection::Trash => self
+                .indices
+                .values()
+                .flat_map(|idx| idx.list_trashed())
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        };
+
+        let q = self.search_query.trim().to_ascii_lowercase();
+        if !q.is_empty() && self.active_section != ActiveSection::Drive {
+            nodes.retain(|n| n.name.to_ascii_lowercase().contains(&q));
+        }
+
+        let order = self.config.sort_order;
+        let field = self.config.sort_field;
+        nodes.sort_by(|a, b| {
+            // Keep folders grouped ahead of files in normal listings.
+            let dir_cmp = (a.kind != NodeKind::Dir).cmp(&(b.kind != NodeKind::Dir));
+            if dir_cmp != std::cmp::Ordering::Equal {
+                return dir_cmp;
+            }
+            let ord = match field {
+                SortField::Name => a
+                    .name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase()),
+                SortField::Size => a.size.cmp(&b.size),
+                SortField::Modified => a.mtime_ms.cmp(&b.mtime_ms),
+                SortField::Kind => a.mime.cmp(&b.mime),
+            };
+            if order == SortOrder::Desc {
+                ord.reverse()
+            } else {
+                ord
+            }
+        });
+        nodes
+    }
+
+    pub fn selected_node(&self) -> Option<IndexNode> {
+        let target = self.selected_path.as_deref()?;
+        if let Some(idx) = self.active_index()
+            && let Some(n) = idx.get(target)
+        {
+            return Some(n.clone());
+        }
+        for idx in self.indices.values() {
+            if let Some(n) = idx.get(target) {
+                return Some(n.clone());
+            }
+        }
+        None
+    }
+
+    pub fn active_transfer_count(&self) -> usize {
+        self.transfers
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.state,
+                    telefiles_core::transfers::TransferState::Running
+                        | telefiles_core::transfers::TransferState::Queued
+                )
+            })
+            .count()
+    }
+
+    pub fn is_view_mode(&self, m: ViewMode) -> bool {
+        self.config.view_mode == m
+    }
+}

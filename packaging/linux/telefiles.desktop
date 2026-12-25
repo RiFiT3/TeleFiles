@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=TeleFiles
+GenericName=Cloud File Manager
+Comment=Fast native desktop client for Telegram-backed files and Google Drive
+Exec=telefiles
+Icon=telefiles
+Terminal=false
+Categories=Utility;FileManager;Network;
+Keywords=telegram;google drive;cloud;files;storage;encryption;
+StartupWMClass=telefiles

@@ -1,0 +1,9 @@
+pub mod browser;
+pub mod encryption;
+pub mod inspector;
+pub mod modals;
+pub mod settings;
+pub mod sidebar;
+pub mod sync_view;
+pub mod toolbar;
+pub mod transfers;
