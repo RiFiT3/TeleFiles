@@ -1,12 +1,15 @@
 use crate::icons;
 use crate::messages::{ActiveSection, Message, SettingsTab};
-use crate::state::TeleFilesState;
+use crate::state::{TeleFilesState, ThumbHandle, format_duration_ms};
 use crate::theme::{self, Palette};
-use iced::widget::{Row, button, column, container, row, rule, scrollable, text};
-use iced::{Alignment, Border, Element, Length};
+use iced::widget::{
+    Row, button, column, container, image, row, rule, scrollable, space, stack, svg, text,
+};
+use iced::{Alignment, Border, Color, ContentFit, Element, Length};
 use telefiles_core::config::ViewMode;
 use telefiles_core::index::{IndexNode, NodeKind};
 use telefiles_core::{format_bytes, format_timestamp_ms};
+use telefiles_platform::{ext_of, is_video_file, render_doc_badge_svg};
 use telefiles_providers::ProviderState;
 
 pub fn view(state: &TeleFilesState, p: Palette) -> Element<'_, Message> {
@@ -78,10 +81,10 @@ pub fn view(state: &TeleFilesState, p: Palette) -> Element<'_, Message> {
             && state.search_query.trim().is_empty()
         {
             (
-                    "Connect a cloud account to get started",
-                    "TeleFiles ships with no embedded credentials. Add your Telegram API keys or Google Drive OAuth credentials in Settings -> Accounts. Your session stays only on this computer.".into(),
-                    Some((t.connect_accounts, Message::SelectSection(ActiveSection::Settings))),
-                )
+                "Connect a cloud account to get started",
+                "TeleFiles ships with no embedded credentials. Add your Telegram API keys or Google Drive OAuth credentials in Settings -> Accounts. Your session stays only on this computer.".into(),
+                Some((t.connect_accounts, Message::SelectSection(ActiveSection::Settings))),
+            )
         } else if !state.search_query.trim().is_empty() {
             (
                 "No matching files",
@@ -126,7 +129,7 @@ pub fn view(state: &TeleFilesState, p: Palette) -> Element<'_, Message> {
 
         if let Some((btn_lbl, msg)) = cta {
             col = col.push(
-                button(text(btn_lbl).size(13).color(iced::Color::WHITE))
+                button(text(btn_lbl).size(13).color(Color::WHITE))
                     .padding([8, 16])
                     .style(theme::primary_btn(p))
                     .on_press(msg),
@@ -153,8 +156,8 @@ pub fn view(state: &TeleFilesState, p: Palette) -> Element<'_, Message> {
 
     let content: Element<'_, Message> = match state.config.view_mode {
         ViewMode::Details => details_view(state, &items, p),
-        ViewMode::Thumbnails => grid_view(state, &items, 168.0, 122.0, p),
-        ViewMode::Icons => grid_view(state, &items, 124.0, 98.0, p),
+        ViewMode::Thumbnails => grid_view(state, &items, 206.0, 174.0, 186.0, 114.0, true, p),
+        ViewMode::Icons => grid_view(state, &items, 148.0, 134.0, 128.0, 78.0, false, p),
     };
 
     container(content)
@@ -210,6 +213,13 @@ fn details_view<'a>(
         if is_offline {
             badges = badges.push(icons::pin(12.0, p.success));
         }
+        if let Some(dur) = item.duration_ms {
+            badges = badges.push(
+                container(text(format_duration_ms(dur)).size(10).color(p.text_muted))
+                    .padding([1, 5])
+                    .style(theme::pill_style(p.surface_alt, p.text_muted)),
+            );
+        }
         if item.incomplete {
             badges = badges.push(
                 container(text("incomplete").size(10).color(p.danger))
@@ -218,8 +228,37 @@ fn details_view<'a>(
             );
         }
 
+        let leading: Element<'_, Message> = if item.kind == NodeKind::Dir {
+            icons::category_icon(item.category(), 20.0, p).into()
+        } else if let Some(handle) = state.thumb_handle_for(item) {
+            match handle {
+                ThumbHandle::Raster(h) => container(
+                    image(h.clone())
+                        .width(Length::Fixed(28.0))
+                        .height(Length::Fixed(24.0))
+                        .content_fit(ContentFit::Cover),
+                )
+                .clip(true)
+                .style(move |_| container::Style {
+                    border: Border {
+                        radius: 4.0.into(),
+                        color: p.border,
+                        width: 1.0,
+                    },
+                    ..Default::default()
+                })
+                .into(),
+                ThumbHandle::Svg(h) => svg(h.clone())
+                    .width(Length::Fixed(28.0))
+                    .height(Length::Fixed(22.0))
+                    .into(),
+            }
+        } else {
+            icons::category_icon(item.category(), 20.0, p).into()
+        };
+
         let name_cell = row![
-            icons::category_icon(item.category(), 18.0, p),
+            leading,
             column![
                 row![text(item.name.clone()).size(13).color(p.text), badges]
                     .spacing(5)
@@ -324,10 +363,14 @@ fn details_view<'a>(
             .align_y(Alignment::Center),
         )
         .width(Length::Fill)
-        .padding([7, 10])
+        .padding([6, 10])
         .style(theme::row_btn(p, selected))
-        .on_press(if item.kind == NodeKind::Dir && selected {
-            Message::OpenItem(item.clone())
+        .on_press(if selected {
+            if item.kind == NodeKind::Dir {
+                Message::OpenItem(item.clone())
+            } else {
+                Message::OpenPreview(item.clone())
+            }
         } else {
             Message::SelectItem(Some(item.path.clone()))
         });
@@ -379,45 +422,265 @@ fn short_kind_label(item: &IndexNode) -> String {
     }
 }
 
+fn truncate_name(name: &str, max_chars: usize) -> String {
+    if name.chars().count() <= max_chars {
+        name.to_string()
+    } else {
+        let mut s: String = name.chars().take(max_chars - 1).collect();
+        s.push('…');
+        s
+    }
+}
+
+/// Renders a crisp Teldra-style preview frame (real photo, video frame + play button + duration,
+/// album cover, text-page SVG, or color-coded document badge SVG).
+pub fn preview_tile_widget<'a>(
+    state: &'a TeleFilesState,
+    item: &IndexNode,
+    w: f32,
+    h: f32,
+    p: Palette,
+) -> Element<'a, Message> {
+    if item.kind == NodeKind::Dir {
+        return container(icons::folder((h * 0.56).min(56.0), p.accent))
+            .width(Length::Fixed(w))
+            .height(Length::Fixed(h))
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(p.accent_soft.into()),
+                border: Border {
+                    radius: 8.0.into(),
+                    color: p.border,
+                    width: 1.0,
+                },
+                ..Default::default()
+            })
+            .into();
+    }
+
+    let is_video = item.mime.starts_with("video/") || is_video_file(&item.name);
+    let has_raster = matches!(state.thumb_handle_for(item), Some(ThumbHandle::Raster(_)));
+
+    let base: Element<'a, Message> = match state.thumb_handle_for(item) {
+        Some(ThumbHandle::Raster(handle)) => container(
+            image(handle.clone())
+                .width(Length::Fixed(w - 2.0))
+                .height(Length::Fixed(h - 2.0))
+                .content_fit(ContentFit::Contain),
+        )
+        .width(Length::Fixed(w))
+        .height(Length::Fixed(h))
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .clip(true)
+        .style(move |_| container::Style {
+            background: Some(
+                if is_video {
+                    Color::from_rgb(0.06, 0.09, 0.15)
+                } else {
+                    p.surface_alt
+                }
+                .into(),
+            ),
+            border: Border {
+                radius: 8.0.into(),
+                color: p.border,
+                width: 1.0,
+            },
+            ..Default::default()
+        })
+        .into(),
+        Some(ThumbHandle::Svg(handle)) => container(
+            svg(handle.clone())
+                .width(Length::Fixed(w))
+                .height(Length::Fixed(h))
+                .content_fit(ContentFit::Contain),
+        )
+        .width(Length::Fixed(w))
+        .height(Length::Fixed(h))
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .clip(true)
+        .style(move |_| container::Style {
+            background: Some(p.surface_alt.into()),
+            border: Border {
+                radius: 8.0.into(),
+                color: p.border,
+                width: 1.0,
+            },
+            ..Default::default()
+        })
+        .into(),
+        None => {
+            let badge_svg = render_doc_badge_svg(&ext_of(&item.name));
+            container(
+                svg(svg::Handle::from_memory(badge_svg))
+                    .width(Length::Fixed(w))
+                    .height(Length::Fixed(h))
+                    .content_fit(ContentFit::Contain),
+            )
+            .width(Length::Fixed(w))
+            .height(Length::Fixed(h))
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .clip(true)
+            .style(move |_| container::Style {
+                background: Some(p.surface_alt.into()),
+                border: Border {
+                    radius: 8.0.into(),
+                    color: p.border,
+                    width: 1.0,
+                },
+                ..Default::default()
+            })
+            .into()
+        }
+    };
+
+    // Overlays: video play button + duration pill, lock / offline badges
+    let mut overlay_col = column![].width(Length::Fixed(w)).height(Length::Fixed(h));
+
+    // Top row: subtle status badges (encrypted / offline)
+    let mut top_row = row![].padding(6).width(Length::Fill);
+    if item.encrypted {
+        top_row = top_row.push(
+            container(icons::lock(11.0, Color::WHITE))
+                .padding([3, 5])
+                .style(|_| container::Style {
+                    background: Some(Color::from_rgba(0.85, 0.35, 0.15, 0.90).into()),
+                    border: Border {
+                        radius: 6.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+        );
+    }
+    top_row = top_row.push(space::horizontal());
+    if state.offline.is_marked(&item.drive_id, &item.path) {
+        top_row = top_row.push(
+            container(icons::pin(11.0, Color::WHITE))
+                .padding([3, 5])
+                .style(|_| container::Style {
+                    background: Some(Color::from_rgba(0.09, 0.54, 0.33, 0.90).into()),
+                    border: Border {
+                        radius: 6.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+        );
+    }
+    overlay_col = overlay_col.push(top_row);
+
+    // Center play circle on raster video thumbnails (matching Teldra's video grid)
+    if is_video && has_raster {
+        const PLAY_BADGE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="38" height="38" viewBox="0 0 38 38"><circle cx="19" cy="19" r="17.5" fill="#0D1729" fill-opacity="0.72" stroke="#FFFFFF" stroke-opacity="0.80" stroke-width="1.5"/><polygon points="15,11 27,19 15,27" fill="#FFFFFF"/></svg>"##;
+        overlay_col = overlay_col.push(
+            container(
+                svg(svg::Handle::from_memory(PLAY_BADGE_SVG))
+                    .width(Length::Fixed(38.0))
+                    .height(Length::Fixed(38.0)),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+        );
+    } else {
+        overlay_col = overlay_col.push(space::vertical());
+    }
+
+    // Bottom-right duration pill for videos/audio
+    if let Some(dur) = item.duration_ms {
+        overlay_col = overlay_col.push(
+            row![
+                space::horizontal(),
+                container(text(format_duration_ms(dur)).size(10).color(Color::WHITE),)
+                    .padding([2, 6])
+                    .style(|_| container::Style {
+                        background: Some(Color::from_rgba(0.04, 0.07, 0.12, 0.80).into()),
+                        border: Border {
+                            radius: 4.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+            ]
+            .padding(6)
+            .width(Length::Fill),
+        );
+    }
+
+    stack![base, overlay_col]
+        .width(Length::Fixed(w))
+        .height(Length::Fixed(h))
+        .into()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn grid_view<'a>(
     state: &'a TeleFilesState,
     items: &[IndexNode],
     card_w: f32,
     card_h: f32,
+    thumb_w: f32,
+    thumb_h: f32,
+    show_meta: bool,
     p: Palette,
 ) -> Element<'a, Message> {
-    let per_row = if state.config.show_inspector {
-        3usize
+    let per_row = if show_meta {
+        if state.config.show_inspector {
+            3usize
+        } else {
+            4usize
+        }
+    } else if state.config.show_inspector {
+        4usize
     } else {
-        5usize
+        6usize
     };
-    let mut rows_col = column![].spacing(10).padding(14);
+    let max_name = if show_meta { 24 } else { 17 };
+
+    let mut rows_col = column![].spacing(12).padding(14);
     for chunk in items.chunks(per_row) {
-        let mut r = Row::new().spacing(10);
+        let mut r = Row::new().spacing(12);
         for item in chunk {
             let selected = state.selected_path.as_deref() == Some(item.path.as_str());
+            let sub_line = if item.kind == NodeKind::Dir {
+                "Folder".to_string()
+            } else if show_meta {
+                match (item.width, item.height) {
+                    (Some(w), Some(h)) => format!("{} · {w}×{h}", format_bytes(item.size)),
+                    _ => format!("{} · {}", short_kind_label(item), format_bytes(item.size)),
+                }
+            } else {
+                format_bytes(item.size)
+            };
+
             let tile = button(
                 column![
-                    icons::category_icon(item.category(), 34.0, p),
-                    text(item.name.clone()).size(12).color(p.text),
-                    text(if item.kind == NodeKind::Dir {
-                        "Folder".to_string()
-                    } else {
-                        format_bytes(item.size)
-                    })
-                    .size(10)
-                    .color(p.text_muted),
+                    preview_tile_widget(state, item, thumb_w, thumb_h, p),
+                    text(truncate_name(&item.name, max_name))
+                        .size(12)
+                        .color(p.text),
+                    text(sub_line).size(10).color(p.text_muted),
                 ]
-                .spacing(6)
+                .spacing(5)
                 .align_x(Alignment::Center)
                 .width(Length::Fill),
             )
             .width(Length::Fixed(card_w))
             .height(Length::Fixed(card_h))
-            .padding(10)
+            .padding(9)
             .style(theme::row_btn(p, selected))
-            .on_press(if item.kind == NodeKind::Dir && selected {
-                Message::OpenItem(item.clone())
+            .on_press(if selected {
+                if item.kind == NodeKind::Dir {
+                    Message::OpenItem(item.clone())
+                } else {
+                    Message::OpenPreview(item.clone())
+                }
             } else {
                 Message::SelectItem(Some(item.path.clone()))
             });

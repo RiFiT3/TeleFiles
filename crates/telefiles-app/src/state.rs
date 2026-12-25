@@ -2,10 +2,12 @@ use crate::messages::{
     ActiveSection, DriveListEntry, ModalState, ProxyDraft, SettingsTab, SyncPreviewState,
     TransfersTab,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use telefiles_core::cache::{CacheStats, PendingRcloneUpload, cache_stats};
+use telefiles_core::cipher_job::CipherJob;
 use telefiles_core::config::{
     AppConfig, AppPaths, SortField, SortOrder, ThemePreference, ViewMode,
 };
@@ -16,12 +18,26 @@ use telefiles_core::migration::detect_teldra_data_dir;
 use telefiles_core::offline::OfflineIndex;
 use telefiles_core::sync::{SyncMode, SyncStateFile};
 use telefiles_core::transfers::{PendingQueueSnapshot, TransferHistory, TransferItem};
-use telefiles_platform::{MediaCapabilities, is_autostart_enabled};
+use telefiles_platform::{MediaCapabilities, is_autostart_enabled, thumb_cache_key};
 use telefiles_providers::{
     GoogleDriveProvider, PkceChallenge, ProviderState, ProviderStatus, StorageProvider,
     TelegramChannelInfo, TelegramClientManager, TelegramDriveProvider,
 };
 use tokio::sync::watch;
+
+pub const MAX_THUMB_CACHE_BYTES: usize = 48 * 1024 * 1024;
+pub const MAX_CONCURRENT_THUMBS: usize = 4;
+
+#[derive(Clone)]
+pub enum ThumbHandle {
+    Raster(iced::widget::image::Handle),
+    Svg(iced::widget::svg::Handle),
+}
+
+pub struct ThumbEntry {
+    pub handle: ThumbHandle,
+    pub bytes: usize,
+}
 
 pub struct StatusBanner {
     pub text: String,
@@ -53,10 +69,20 @@ pub struct TeleFilesState {
     pub modal: ModalState,
     pub banner: Option<StatusBanner>,
 
+    // Thumbnails & rich previews (bounded LRU in memory + disk cache in data_dir/thumbnails)
+    pub thumb_handles: HashMap<String, ThumbEntry>,
+    pub thumb_lru: VecDeque<String>,
+    pub thumb_bytes: usize,
+    pub thumb_inflight: HashSet<String>,
+    pub thumb_failed: HashMap<String, Instant>,
+    pub thumb_generation: u64,
+    pub inspector_preview_text: Option<(String, String)>,
+
     // Transfers & history
     pub transfers_tab: TransfersTab,
     pub transfers: Vec<TransferItem>,
     pub transfer_cancels: HashMap<String, watch::Sender<bool>>,
+    pub live_progress: Arc<Mutex<HashMap<String, (u64, u64)>>>,
     pub history: TransferHistory,
     pub pending_rclone: Vec<PendingRcloneUpload>,
 
@@ -77,6 +103,8 @@ pub struct TeleFilesState {
     pub last_recovery_code: Option<String>,
     pub last_keyreq_code: Option<String>,
     pub last_keyreq_msg: Option<String>,
+    pub cipher_job: Option<CipherJob>,
+    pub cipher_cancel: Option<watch::Sender<bool>>,
 
     // Settings UI state
     pub settings_tab: SettingsTab,
@@ -212,9 +240,17 @@ impl TeleFilesState {
             loading_drives: HashMap::new(),
             modal: ModalState::None,
             banner: None,
+            thumb_handles: HashMap::new(),
+            thumb_lru: VecDeque::new(),
+            thumb_bytes: 0,
+            thumb_inflight: HashSet::new(),
+            thumb_failed: HashMap::new(),
+            thumb_generation: 0,
+            inspector_preview_text: None,
             transfers_tab: TransfersTab::Active,
             transfers: pending_snap.items,
             transfer_cancels: HashMap::new(),
+            live_progress: Arc::new(Mutex::new(HashMap::new())),
             history,
             pending_rclone: Vec::new(),
             offline,
@@ -229,6 +265,8 @@ impl TeleFilesState {
             last_recovery_code: None,
             last_keyreq_code: None,
             last_keyreq_msg: None,
+            cipher_job: None,
+            cipher_cancel: None,
             settings_tab: SettingsTab::Accounts,
             cache_stats: cstats,
             capabilities,
@@ -493,5 +531,57 @@ impl TeleFilesState {
 
     pub fn is_view_mode(&self, m: ViewMode) -> bool {
         self.config.view_mode == m
+    }
+
+    pub fn thumb_key_for(node: &IndexNode) -> String {
+        thumb_cache_key(&node.drive_id, &node.path, &node.etag())
+    }
+
+    pub fn thumb_handle_for(&self, node: &IndexNode) -> Option<&ThumbHandle> {
+        let key = Self::thumb_key_for(node);
+        self.thumb_handles.get(&key).map(|e| &e.handle)
+    }
+
+    pub fn insert_thumb(&mut self, key: String, handle: ThumbHandle, bytes: usize) {
+        if let Some(prev) = self.thumb_handles.remove(&key) {
+            self.thumb_bytes = self.thumb_bytes.saturating_sub(prev.bytes);
+            self.thumb_lru.retain(|k| k != &key);
+        }
+        self.thumb_bytes = self.thumb_bytes.saturating_add(bytes);
+        self.thumb_lru.push_back(key.clone());
+        self.thumb_handles.insert(key, ThumbEntry { handle, bytes });
+        while self.thumb_bytes > MAX_THUMB_CACHE_BYTES && self.thumb_lru.len() > 1 {
+            if let Some(oldest) = self.thumb_lru.pop_front()
+                && let Some(evicted) = self.thumb_handles.remove(&oldest)
+            {
+                self.thumb_bytes = self.thumb_bytes.saturating_sub(evicted.bytes);
+            }
+        }
+    }
+
+    pub fn bump_thumb_generation(&mut self) {
+        self.thumb_generation = self.thumb_generation.wrapping_add(1);
+        self.thumb_inflight.clear();
+    }
+
+    pub fn clear_thumb_memory(&mut self) {
+        self.thumb_handles.clear();
+        self.thumb_lru.clear();
+        self.thumb_bytes = 0;
+        self.thumb_inflight.clear();
+        self.thumb_failed.clear();
+        self.bump_thumb_generation();
+    }
+}
+
+pub fn format_duration_ms(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let h = total_secs / 3600;
+    let m = (total_secs % 3600) / 60;
+    let s = total_secs % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
     }
 }

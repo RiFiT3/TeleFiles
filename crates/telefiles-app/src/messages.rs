@@ -82,6 +82,18 @@ pub enum ModalState {
         cue_count: usize,
         preview_vtt: String,
     },
+    MediaPreview {
+        node: IndexNode,
+        text_content: Option<String>,
+        editable: bool,
+        dirty: bool,
+        loading: bool,
+        error: Option<String>,
+    },
+    CopyToDrive {
+        node: IndexNode,
+        target_drive_id: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +110,16 @@ pub enum Message {
         result: Result<usize, String>,
     },
     CapabilitiesLoaded(MediaCapabilities),
+    ThumbnailReady {
+        generation: u64,
+        key: String,
+        is_svg: bool,
+        bytes: Option<Vec<u8>>,
+    },
+    InspectorTextReady {
+        path: String,
+        text: Option<String>,
+    },
 
     // Navigation & views
     SelectSection(ActiveSection),
@@ -114,7 +136,19 @@ pub enum Message {
     OpenItem(IndexNode),
     ToggleTheme,
 
-    // File operations
+    // File operations & previews
+    OpenPreview(IndexNode),
+    PreviewLoaded {
+        path: String,
+        text: Result<Option<String>, String>,
+        editable: bool,
+    },
+    PreviewStep(i32),
+    PreviewTextChanged(String),
+    SavePreviewText,
+    OpenCopyToDrive(IndexNode),
+    CopyTargetChanged(String),
+    ConfirmCopyToDrive,
     PickUploadFiles,
     FilesDropped(Vec<PathBuf>),
     StartUpload {
@@ -187,6 +221,10 @@ pub enum Message {
     OpenForgetKeyModal,
     ConfirmForgetKey,
     ForgetRetiredKey(String),
+    StartBatchEncrypt,
+    BatchCipherTogglePause,
+    BatchCipherCancel,
+    BatchCipherDone(Result<String, String>),
 
     // Settings
     SetSettingsTab(SettingsTab),

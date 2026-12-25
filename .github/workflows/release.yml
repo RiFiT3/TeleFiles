@@ -1,0 +1,134 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux:
+    name: Linux (.deb, .AppImage, .tar.gz)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev libxcb1-dev libfontconfig-dev libfreetype-dev \
+            libxkbcommon-dev pkg-config fuse libfuse2 dpkg-dev curl
+      - name: Build release binary
+        run: cargo build --release --bin telefiles
+      - name: Build Debian package (.deb)
+        run: ./packaging/linux/build-deb.sh
+      - name: Build portable .tar.gz
+        run: |
+          VERSION="$(grep '^version = ' Cargo.toml | head -n1 | cut -d'"' -f2)"
+          mkdir -p target/release-assets/telefiles-${VERSION}-linux-x86_64
+          cp target/release/telefiles target/release-assets/telefiles-${VERSION}-linux-x86_64/
+          cp LICENSE THIRD-PARTY-NOTICES.md README.md target/release-assets/telefiles-${VERSION}-linux-x86_64/
+          tar -C target/release-assets -czf target/release-assets/TeleFiles-${VERSION}-linux-x86_64.tar.gz telefiles-${VERSION}-linux-x86_64
+          cp target/debian/telefiles_${VERSION}_amd64.deb target/release-assets/
+      - name: Build AppImage (.AppImage)
+        run: |
+          mkdir -p target/appimage
+          curl -fsSL -o target/appimage/appimagetool-x86_64.AppImage \
+            https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x target/appimage/appimagetool-x86_64.AppImage
+          ./packaging/linux/build-appimage.sh
+          VERSION="$(grep '^version = ' Cargo.toml | head -n1 | cut -d'"' -f2)"
+          cp target/appimage/TeleFiles-${VERSION}-x86_64.AppImage target/release-assets/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-assets
+          path: |
+            target/release-assets/*.deb
+            target/release-assets/*.AppImage
+            target/release-assets/*.tar.gz
+
+  build-macos:
+    name: macOS (.dmg, .app.zip)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --bin telefiles
+      - name: Package .app and .dmg
+        run: |
+          VERSION="$(grep '^version = ' Cargo.toml | head -n1 | cut -d'"' -f2)"
+          mkdir -p target/release-assets "target/macos/TeleFiles.app/Contents/MacOS" "target/macos/TeleFiles.app/Contents/Resources"
+          cp target/release/telefiles "target/macos/TeleFiles.app/Contents/MacOS/telefiles"
+          chmod +x "target/macos/TeleFiles.app/Contents/MacOS/telefiles"
+          cp packaging/macos/Info.plist "target/macos/TeleFiles.app/Contents/Info.plist"
+          cp assets/icons/telefiles.icns "target/macos/TeleFiles.app/Contents/Resources/telefiles.icns"
+          cp LICENSE THIRD-PARTY-NOTICES.md "target/macos/TeleFiles.app/Contents/Resources/"
+          hdiutil create -volname "TeleFiles" -srcfolder "target/macos/TeleFiles.app" -ov -format UDZO \
+            "target/release-assets/TeleFiles-${VERSION}-macos-$(uname -m).dmg"
+          (cd target/macos && zip -r "../release-assets/TeleFiles-${VERSION}-macos-$(uname -m).app.zip" TeleFiles.app)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-assets
+          path: target/release-assets/*
+
+  build-windows:
+    name: Windows (Setup .exe & portable .zip)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --bin telefiles
+      - name: Build Inno Setup installer and portable zip
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          New-Item -ItemType Directory -Force -Path target/release-assets, target/portable | Out-Null
+          Copy-Item target/release/telefiles.exe, LICENSE, THIRD-PARTY-NOTICES.md, README.md target/portable/
+          Compress-Archive -Path target/portable/* -DestinationPath "target/release-assets/TeleFiles-$version-windows-x64-portable.zip" -Force
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            choco install innosetup -y --no-progress
+            $env:Path += ";C:\Program Files (x86)\Inno Setup 6"
+          }
+          iscc /DMyAppVersion="$version" packaging/windows/telefiles.iss
+          Copy-Item "target/installer/TeleFiles-Setup-$version.exe" target/release-assets/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-assets
+          path: target/release-assets/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-linux, build-macos, build-windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: artifacts/*

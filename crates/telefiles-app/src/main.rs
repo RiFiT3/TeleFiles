@@ -143,12 +143,10 @@ fn theme_of(state: &TeleFilesState) -> Theme {
 
 fn subscription(state: &TeleFilesState) -> Subscription<Message> {
     let events = iced::event::listen().map(Message::WindowEvent);
-    let poll_secs = state.config.background_poll_secs;
-    if poll_secs > 0 && state.active_transfer_count() > 0 {
+    if state.active_transfer_count() > 0 {
         Subscription::batch([
             events,
-            iced::time::every(Duration::from_secs(poll_secs.max(15)))
-                .map(|_| Message::PeriodicTick),
+            iced::time::every(Duration::from_millis(300)).map(|_| Message::PeriodicTick),
         ])
     } else {
         events
@@ -164,6 +162,335 @@ fn active_provider(state: &TeleFilesState, drive_id: &str) -> Option<Arc<dyn Sto
             .get(drive_id)
             .map(|p| p.clone() as Arc<dyn StorageProvider>)
     }
+}
+
+/// Schedules up to `MAX_CONCURRENT_THUMBS` visible file thumbnails at low priority.
+/// Never blocks the UI thread: checks disk cache -> local offline copy -> Drive thumbnailLink
+/// -> partial byte-range read (EXIF / ID3 / FLAC / Office / text SVG).
+fn schedule_visible_thumbnails(state: &mut TeleFilesState) -> Task<Message> {
+    use state::{MAX_CONCURRENT_THUMBS, TeleFilesState as S};
+    use telefiles_platform::{
+        FULL_IMAGE_PREVIEW_MAX_BYTES, THUMB_MAX_DIM, ThumbnailFormat, build_image_thumbnail,
+        ext_of, extract_audio_cover, extract_exif_thumbnail, extract_text_head,
+        extract_zip_thumbnail_from_bytes, fetch_remote_thumbnail, generate_thumbnail_from_local,
+        is_audio_file, is_image_file, is_office_zip, is_text_previewable, load_cached_thumbnail,
+        render_text_preview_svg, store_cached_thumbnail,
+    };
+
+    if state.thumb_inflight.len() >= MAX_CONCURRENT_THUMBS {
+        return Task::none();
+    }
+    let slots = MAX_CONCURRENT_THUMBS - state.thumb_inflight.len();
+    let cooldown = Duration::from_secs(600);
+    let now = Instant::now();
+    let generation = state.thumb_generation;
+    let thumbs_dir = state.paths.data_dir.join("thumbnails");
+    let offline_dir = state.paths.offline_dir.clone();
+    let max_mb = state.config.cache.thumbnails_max_mb;
+
+    let candidates: Vec<IndexNode> = state
+        .visible_nodes()
+        .into_iter()
+        .filter(|n| n.kind == NodeKind::File)
+        .filter(|n| {
+            let k = S::thumb_key_for(n);
+            if state.thumb_handles.contains_key(&k) || state.thumb_inflight.contains(&k) {
+                return false;
+            }
+            if let Some(failed_at) = state.thumb_failed.get(&k)
+                && now.duration_since(*failed_at) < cooldown
+            {
+                return false;
+            }
+            true
+        })
+        .take(slots)
+        .collect();
+
+    if candidates.is_empty() {
+        return Task::none();
+    }
+
+    let mut tasks = Vec::with_capacity(candidates.len());
+    for node in candidates {
+        let key = S::thumb_key_for(&node);
+        state.thumb_inflight.insert(key.clone());
+        let local_copy = state.offline.valid_local_copy(
+            &offline_dir,
+            &node.drive_id,
+            &node.path,
+            &node.etag(),
+            node.size,
+        );
+        let provider = active_provider(state, &node.drive_id);
+        let gd_token = if node.drive_id == "gdrive" {
+            state.gdrive.access_token_snapshot()
+        } else {
+            None
+        };
+        let thumbs_dir_c = thumbs_dir.clone();
+        let key_c = key.clone();
+        tasks.push(Task::perform(
+            async move {
+                // 1. Persistent disk cache hit (Teldra-compatible `m<sha1>.img`).
+                let disk = {
+                    let td = thumbs_dir_c.clone();
+                    let k = key_c.clone();
+                    tokio::task::spawn_blocking(move || load_cached_thumbnail(&td, &k))
+                        .await
+                        .ok()
+                        .flatten()
+                };
+                if let Some(hit) = disk {
+                    return (hit.format == ThumbnailFormat::Svg, Some(hit.bytes));
+                }
+
+                // 2. Local offline copy (photos, video frames via ffmpeg, album covers, Office, text).
+                if let Some(local_path) = local_copy {
+                    let td = thumbs_dir_c.clone();
+                    let k = key_c.clone();
+                    let name = node.name.clone();
+                    let local_res = tokio::task::spawn_blocking(move || {
+                        generate_thumbnail_from_local(&local_path, &name, &td, &k, max_mb)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(hit) = local_res {
+                        return (hit.format == ThumbnailFormat::Svg, Some(hit.bytes));
+                    }
+                }
+
+                // 3. Google Drive `thumbnailLink` (fast HTTPS fetch).
+                if let Some(ref url) = node.thumb_url
+                    && let Some(hit) = fetch_remote_thumbnail(
+                        url,
+                        gd_token.as_deref(),
+                        &thumbs_dir_c,
+                        &key_c,
+                        max_mb,
+                    )
+                    .await
+                {
+                    return (hit.format == ThumbnailFormat::Svg, Some(hit.bytes));
+                }
+
+                // 4. Connected provider partial byte-range read (EXIF / ID3 / FLAC / Office / text).
+                let Some(prov) = provider else {
+                    return (false, None);
+                };
+                let status = prov.status();
+                if status.state != telefiles_providers::ProviderState::Connected {
+                    return (false, None);
+                }
+                let ext = ext_of(&node.name);
+                if is_image_file(&node.name) {
+                    if matches!(ext.as_str(), "jpg" | "jpeg")
+                        && node.size > 256 * 1024
+                        && let Ok(head) = prov.download_range(&node, 0, 131_071).await
+                        && let Some(exif) = extract_exif_thumbnail(&head)
+                        && exif.len() > 1024
+                    {
+                        store_cached_thumbnail(&thumbs_dir_c, &key_c, &exif, max_mb);
+                        return (false, Some(exif));
+                    }
+                    if node.size > 0
+                        && node.size <= FULL_IMAGE_PREVIEW_MAX_BYTES
+                        && let Ok(raw) = prov.download_range(&node, 0, node.size - 1).await
+                        && let Ok(thumb) = build_image_thumbnail(&raw, THUMB_MAX_DIM)
+                    {
+                        store_cached_thumbnail(&thumbs_dir_c, &key_c, &thumb, max_mb);
+                        return (false, Some(thumb));
+                    }
+                } else if is_audio_file(&node.name) && node.size > 0 {
+                    let end = (node.size - 1).min(524_287);
+                    if let Ok(head) = prov.download_range(&node, 0, end).await
+                        && let Some(cover) = extract_audio_cover(&head)
+                        && let Ok(thumb) = build_image_thumbnail(&cover, THUMB_MAX_DIM)
+                    {
+                        store_cached_thumbnail(&thumbs_dir_c, &key_c, &thumb, max_mb);
+                        return (false, Some(thumb));
+                    }
+                } else if is_text_previewable(&node.name) && node.size > 0 {
+                    let end = (node.size - 1).min(4095);
+                    if let Ok(head) = prov.download_range(&node, 0, end).await
+                        && let Some(txt) = extract_text_head(&head)
+                    {
+                        let svg = render_text_preview_svg(&txt, &ext);
+                        return (true, Some(svg));
+                    }
+                } else if is_office_zip(&node.name)
+                    && node.size > 0
+                    && node.size <= 8 * 1024 * 1024
+                    && let Ok(raw) = prov.download_range(&node, 0, node.size - 1).await
+                    && let Some(raw_thumb) = extract_zip_thumbnail_from_bytes(&raw)
+                {
+                    let final_bytes =
+                        build_image_thumbnail(&raw_thumb, THUMB_MAX_DIM).unwrap_or(raw_thumb);
+                    store_cached_thumbnail(&thumbs_dir_c, &key_c, &final_bytes, max_mb);
+                    return (false, Some(final_bytes));
+                }
+
+                (false, None)
+            },
+            move |(is_svg, bytes)| Message::ThumbnailReady {
+                generation,
+                key: key.clone(),
+                is_svg,
+                bytes,
+            },
+        ));
+    }
+
+    Task::batch(tasks)
+}
+
+fn load_inspector_snippet(state: &TeleFilesState, node: &IndexNode) -> Task<Message> {
+    use telefiles_platform::{
+        ext_of, extract_office_text, extract_text_head, is_office_zip, is_text_previewable,
+    };
+    if node.kind == NodeKind::Dir
+        || (!is_text_previewable(&node.name) && !is_office_zip(&node.name))
+    {
+        return Task::none();
+    }
+    let path = node.path.clone();
+    let name = node.name.clone();
+    let local_copy = state.offline.valid_local_copy(
+        &state.paths.offline_dir,
+        &node.drive_id,
+        &node.path,
+        &node.etag(),
+        node.size,
+    );
+    let provider = active_provider(state, &node.drive_id);
+    let node_c = node.clone();
+    Task::perform(
+        async move {
+            let ext = ext_of(&name);
+            let bytes = if let Some(lp) = local_copy {
+                tokio::task::spawn_blocking(move || std::fs::read(lp).ok())
+                    .await
+                    .ok()
+                    .flatten()
+            } else if let Some(prov) = provider
+                && prov.status().state == telefiles_providers::ProviderState::Connected
+                && node_c.size > 0
+                && node_c.size <= 4 * 1024 * 1024
+            {
+                let end = if is_office_zip(&name) {
+                    node_c.size - 1
+                } else {
+                    (node_c.size - 1).min(4095)
+                };
+                prov.download_range(&node_c, 0, end).await.ok()
+            } else {
+                None
+            };
+            bytes.and_then(|b| {
+                if is_office_zip(&name) {
+                    extract_office_text(&b, &ext, 400).ok()
+                } else {
+                    extract_text_head(&b)
+                }
+            })
+        },
+        move |text| Message::InspectorTextReady {
+            path: path.clone(),
+            text,
+        },
+    )
+}
+
+fn open_media_preview(state: &mut TeleFilesState, node: IndexNode) -> Task<Message> {
+    use telefiles_platform::{
+        ext_of, extract_office_text, is_office_zip, is_text_previewable, load_text_preview,
+    };
+    let editable = is_text_previewable(&node.name);
+    let office = is_office_zip(&node.name);
+    let thumb_task = schedule_visible_thumbnails(state);
+
+    if !editable && !office {
+        state.modal = ModalState::MediaPreview {
+            node,
+            text_content: None,
+            editable: false,
+            dirty: false,
+            loading: false,
+            error: None,
+        };
+        return thumb_task;
+    }
+
+    state.modal = ModalState::MediaPreview {
+        node: node.clone(),
+        text_content: None,
+        editable,
+        dirty: false,
+        loading: true,
+        error: None,
+    };
+    let path = node.path.clone();
+    let local_copy = state.offline.valid_local_copy(
+        &state.paths.offline_dir,
+        &node.drive_id,
+        &node.path,
+        &node.etag(),
+        node.size,
+    );
+    let provider = active_provider(state, &node.drive_id);
+    let load_task = Task::perform(
+        async move {
+            let ext = ext_of(&node.name);
+            let res: Result<Option<String>, String> = if let Some(lp) = local_copy {
+                tokio::task::spawn_blocking(move || {
+                    if office {
+                        let raw = std::fs::read(&lp).map_err(|e| e.to_string())?;
+                        extract_office_text(&raw, &ext, 40_000)
+                            .map(Some)
+                            .map_err(|e| e.to_string())
+                    } else {
+                        load_text_preview(&lp, 128 * 1024)
+                            .map(|(t, _)| Some(t))
+                            .map_err(|e| e.to_string())
+                    }
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+            } else if let Some(prov) = provider
+                && prov.status().state == telefiles_providers::ProviderState::Connected
+                && node.size > 0
+                && node.size <= 8 * 1024 * 1024
+            {
+                let end = if office {
+                    node.size - 1
+                } else {
+                    (node.size - 1).min(128 * 1024 - 1)
+                };
+                match prov.download_range(&node, 0, end).await {
+                    Ok(raw) => {
+                        if office {
+                            extract_office_text(&raw, &ext, 40_000)
+                                .map(Some)
+                                .map_err(|e| e.to_string())
+                        } else {
+                            Ok(Some(String::from_utf8_lossy(&raw).into_owned()))
+                        }
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            } else {
+                Err("Connect this drive or mark the file for offline availability to open its full text.".into())
+            };
+            res
+        },
+        move |text| Message::PreviewLoaded {
+            path: path.clone(),
+            text,
+            editable,
+        },
+    );
+    Task::batch([thumb_task, load_task])
 }
 
 fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
@@ -206,8 +533,16 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::PeriodicTick => {
-            state.cache_stats = cache_stats(&state.paths.data_dir, &state.config.cache);
-            state.pending_rclone = list_pending_rclone_uploads(&state.paths.data_dir);
+            if let Ok(map) = state.live_progress.lock() {
+                for item in &mut state.transfers {
+                    if let Some(&(done, total)) = map.get(&item.id) {
+                        item.bytes_done = done;
+                        if total > 0 {
+                            item.bytes_total = total;
+                        }
+                    }
+                }
+            }
             Task::none()
         }
         Message::CapabilitiesLoaded(caps) => {
@@ -215,6 +550,35 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
             state.rclone_found = find_rclone();
             state.mount_driver_error = mount_driver_status().err();
             state.pending_rclone = list_pending_rclone_uploads(&state.paths.data_dir);
+            schedule_visible_thumbnails(state)
+        }
+        Message::ThumbnailReady {
+            generation,
+            key,
+            is_svg,
+            bytes,
+        } => {
+            state.thumb_inflight.remove(&key);
+            if generation != state.thumb_generation {
+                return schedule_visible_thumbnails(state);
+            }
+            if let Some(data) = bytes {
+                let sz = data.len();
+                let handle = if is_svg {
+                    state::ThumbHandle::Svg(iced::widget::svg::Handle::from_memory(data))
+                } else {
+                    state::ThumbHandle::Raster(iced::widget::image::Handle::from_bytes(data))
+                };
+                state.insert_thumb(key, handle, sz);
+            } else {
+                state.thumb_failed.insert(key, Instant::now());
+            }
+            schedule_visible_thumbnails(state)
+        }
+        Message::InspectorTextReady { path, text } => {
+            if state.selected_path.as_deref() == Some(path.as_str()) {
+                state.inspector_preview_text = text.map(|t| (path, t));
+            }
             Task::none()
         }
         Message::SyncCurrentDrive { full } => {
@@ -284,6 +648,17 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
                 state.cache_stats = cache_stats(&state.paths.data_dir, &state.config.cache);
                 state.rclone_found = find_rclone();
                 state.mount_driver_error = mount_driver_status().err();
+                return Task::none();
+            }
+            if matches!(
+                sec,
+                ActiveSection::Drive
+                    | ActiveSection::Favorites
+                    | ActiveSection::Offline
+                    | ActiveSection::Trash
+            ) {
+                state.bump_thumb_generation();
+                return schedule_visible_thumbnails(state);
             }
             Task::none()
         }
@@ -295,9 +670,11 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
                 state.active_drive_id = did;
                 state.current_path = "/".into();
                 state.selected_path = None;
+                state.inspector_preview_text = None;
                 state.active_section = ActiveSection::Drive;
+                state.bump_thumb_generation();
             }
-            Task::none()
+            schedule_visible_thumbnails(state)
         }
         Message::NavigateTo(path) => {
             let norm = normalize_path(&path);
@@ -307,8 +684,10 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
                     .push((state.active_drive_id.clone(), state.current_path.clone()));
                 state.current_path = norm;
                 state.selected_path = None;
+                state.inspector_preview_text = None;
+                state.bump_thumb_generation();
             }
-            Task::none()
+            schedule_visible_thumbnails(state)
         }
         Message::NavigateUp => {
             if state.current_path != "/" {
@@ -322,8 +701,10 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
                 state.active_drive_id = did;
                 state.current_path = path;
                 state.selected_path = None;
+                state.inspector_preview_text = None;
+                state.bump_thumb_generation();
             }
-            Task::none()
+            schedule_visible_thumbnails(state)
         }
         Message::ToggleInspector => {
             state.config.show_inspector = !state.config.show_inspector;
@@ -333,7 +714,7 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
         Message::SetViewMode(m) => {
             state.config.view_mode = m;
             state.save_config();
-            Task::none()
+            schedule_visible_thumbnails(state)
         }
         Message::SetSortField(f) => {
             state.config.sort_field = f;
@@ -350,10 +731,16 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
         }
         Message::SearchChanged(q) => {
             state.search_query = q;
-            Task::none()
+            schedule_visible_thumbnails(state)
         }
         Message::SelectItem(p) => {
             state.selected_path = p;
+            state.inspector_preview_text = None;
+            if let Some(node) = state.selected_node() {
+                let t1 = load_inspector_snippet(state, &node);
+                let t2 = schedule_visible_thumbnails(state);
+                return Task::batch([t1, t2]);
+            }
             Task::none()
         }
         Message::OpenItem(node) => {
@@ -362,7 +749,9 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
                 state.active_drive_id = node.drive_id;
                 state.current_path = node.path;
                 state.selected_path = None;
-                return Task::none();
+                state.inspector_preview_text = None;
+                state.bump_thumb_generation();
+                return schedule_visible_thumbnails(state);
             }
             if is_subtitle_file(&node.name)
                 && let Some(local) = state.offline.valid_local_copy(
@@ -390,7 +779,197 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
             if let Some(ref url) = node.web_view_link {
                 return update(state, Message::OpenExternalUrl(url.clone()));
             }
-            update(state, Message::DownloadSelected(node))
+            open_media_preview(state, node)
+        }
+        Message::OpenPreview(node) => open_media_preview(state, node),
+        Message::PreviewLoaded {
+            path,
+            text,
+            editable,
+        } => {
+            if let ModalState::MediaPreview {
+                node,
+                text_content,
+                editable: ed,
+                loading,
+                error,
+                ..
+            } = &mut state.modal
+                && node.path == path
+            {
+                *loading = false;
+                *ed = editable;
+                match text {
+                    Ok(t) => {
+                        *text_content = t;
+                        *error = None;
+                    }
+                    Err(e) => {
+                        *error = Some(e);
+                    }
+                }
+            }
+            Task::none()
+        }
+        Message::PreviewStep(delta) => {
+            let current_path = match &state.modal {
+                ModalState::MediaPreview { node, .. } => node.path.clone(),
+                _ => return Task::none(),
+            };
+            let files: Vec<IndexNode> = state
+                .visible_nodes()
+                .into_iter()
+                .filter(|n| n.kind == NodeKind::File)
+                .collect();
+            if files.is_empty() {
+                return Task::none();
+            }
+            let idx = files
+                .iter()
+                .position(|n| n.path == current_path)
+                .unwrap_or(0);
+            let next_idx = ((idx as i32 + delta).rem_euclid(files.len() as i32)) as usize;
+            let next_node = files[next_idx].clone();
+            state.selected_path = Some(next_node.path.clone());
+            open_media_preview(state, next_node)
+        }
+        Message::PreviewTextChanged(val) => {
+            if let ModalState::MediaPreview {
+                text_content,
+                dirty,
+                ..
+            } = &mut state.modal
+            {
+                *text_content = Some(val);
+                *dirty = true;
+            }
+            Task::none()
+        }
+        Message::SavePreviewText => {
+            let (node, content) = match &state.modal {
+                ModalState::MediaPreview {
+                    node,
+                    text_content: Some(txt),
+                    ..
+                } => (node.clone(), txt.clone()),
+                _ => return Task::none(),
+            };
+            let tmp_path =
+                state
+                    .paths
+                    .temp_dir
+                    .join(format!("edit-{}-{}", uuid::Uuid::new_v4(), node.name));
+            if let Err(e) = std::fs::write(&tmp_path, content.as_bytes()) {
+                state.set_error(format!("Failed to write temp file: {e}"));
+                return Task::none();
+            }
+            let remote_dir = parent_of(&node.path);
+            let name = node.name.clone();
+            state.modal = ModalState::None;
+            update(
+                state,
+                Message::StartUpload {
+                    local_path: tmp_path,
+                    remote_dir,
+                    file_name: name,
+                    conflict: ConflictStrategy::Replace,
+                },
+            )
+        }
+        Message::OpenCopyToDrive(node) => {
+            let target = state
+                .drives
+                .iter()
+                .find(|d| d.descriptor.id != node.drive_id)
+                .map(|d| d.descriptor.id.clone())
+                .unwrap_or_default();
+            state.modal = ModalState::CopyToDrive {
+                node,
+                target_drive_id: target,
+            };
+            Task::none()
+        }
+        Message::CopyTargetChanged(target) => {
+            if let ModalState::CopyToDrive {
+                target_drive_id, ..
+            } = &mut state.modal
+            {
+                *target_drive_id = target;
+            }
+            Task::none()
+        }
+        Message::ConfirmCopyToDrive => {
+            let (node, target_drive_id) = match state.modal.clone() {
+                ModalState::CopyToDrive {
+                    node,
+                    target_drive_id,
+                } => (node, target_drive_id),
+                _ => return Task::none(),
+            };
+            state.modal = ModalState::None;
+            let Some(src_prov) = active_provider(state, &node.drive_id) else {
+                state.set_error("Source drive is not connected.");
+                return Task::none();
+            };
+            let Some(dst_prov) = active_provider(state, &target_drive_id) else {
+                state.set_error(
+                    "Destination drive is not connected. Connect it in Settings -> Accounts.",
+                );
+                return Task::none();
+            };
+            let mut dst_idx = state
+                .indices
+                .get(&target_drive_id)
+                .cloned()
+                .unwrap_or_else(|| IndexStore::new(&target_drive_id));
+            let encrypt = state
+                .keyring
+                .lock()
+                .unwrap()
+                .encrypt_uploads_enabled(&target_drive_id);
+            let tmp =
+                state
+                    .paths
+                    .temp_dir
+                    .join(format!("copy-{}-{}", uuid::Uuid::new_v4(), node.name));
+            let data_dir = state.paths.data_dir.clone();
+            let (_tx, cancel_rx) = watch::channel(false);
+            let progress: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(|_, _| {});
+            state.set_info(format!("Copying \"{}\" to {target_drive_id}…", node.name));
+            Task::perform(
+                async move {
+                    let res = async {
+                        src_prov
+                            .download_file(&node, &tmp, cancel_rx.clone(), progress.clone())
+                            .await?;
+                        dst_prov
+                            .upload_file(
+                                &tmp,
+                                "/",
+                                &node.name,
+                                encrypt,
+                                &mut dst_idx,
+                                cancel_rx,
+                                progress,
+                            )
+                            .await?;
+                        if let Ok(mut db) = telefiles_core::SqliteIndexCache::open(&data_dir) {
+                            let _ = db.replace_drive_nodes(&dst_idx);
+                        }
+                        Ok::<_, telefiles_core::TeleFilesError>(format!(
+                            "Copied \"{}\" to {target_drive_id}.",
+                            node.name
+                        ))
+                    }
+                    .await;
+                    let _ = std::fs::remove_file(&tmp);
+                    res.map_err(|e| e.to_string())
+                },
+                |message| Message::ProviderOpFinished {
+                    message,
+                    refresh: true,
+                },
+            )
         }
         Message::ToggleTheme => {
             state.config.theme = if state.is_dark_theme() {
@@ -515,7 +1094,13 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
                 .get(&did)
                 .cloned()
                 .unwrap_or_else(|| IndexStore::new(&did));
-            let progress = Arc::new(|_d, _t| {});
+            let progress_map = Arc::clone(&state.live_progress);
+            let tx_prog = tx_id.clone();
+            let progress: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(move |done, total| {
+                if let Ok(mut map) = progress_map.lock() {
+                    map.insert(tx_prog.clone(), (done, total));
+                }
+            });
             let data_dir = state.paths.data_dir.clone();
             let tx_out = tx_id.clone();
             Task::perform(
@@ -546,6 +1131,9 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
         }
         Message::UploadFinished { id, result } => {
             state.transfer_cancels.remove(&id);
+            if let Ok(mut map) = state.live_progress.lock() {
+                map.remove(&id);
+            }
             let now = chrono::Utc::now().timestamp_millis();
             let mut banner_msg: Option<(String, bool)> = None;
             let mut uploaded_node: Option<IndexNode> = None;
@@ -624,7 +1212,13 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
                 },
             );
             state.persist_queue();
-            let progress = Arc::new(|_d, _t| {});
+            let progress_map = Arc::clone(&state.live_progress);
+            let tx_prog = tx_id.clone();
+            let progress: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(move |done, total| {
+                if let Ok(mut map) = progress_map.lock() {
+                    map.insert(tx_prog.clone(), (done, total));
+                }
+            });
             let dest_out = dest.clone();
             Task::perform(
                 async move {
@@ -642,6 +1236,9 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
         }
         Message::DownloadFinished { id, result } => {
             state.transfer_cancels.remove(&id);
+            if let Ok(mut map) = state.live_progress.lock() {
+                map.remove(&id);
+            }
             let mut banner_msg: Option<(String, bool)> = None;
             if let Some(item) = state.transfers.iter_mut().find(|t| t.id == id) {
                 item.finished_ms = Some(chrono::Utc::now().timestamp_millis());
@@ -1456,6 +2053,168 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
             }
             Task::none()
         }
+        Message::StartBatchEncrypt => {
+            use telefiles_core::cipher_job::{
+                CipherItemState, CipherJob, CipherJobItem, CipherJobKind, CipherJobState,
+                MAX_CONSECUTIVE_ERRORS,
+            };
+            let did = state.active_drive_id.clone();
+            let Some(provider) = active_provider(state, &did) else {
+                state.set_error(
+                    "Connect this drive in Settings -> Accounts before running batch encryption.",
+                );
+                return Task::none();
+            };
+            let nodes: Vec<IndexNode> = state
+                .indices
+                .get(&did)
+                .map(|idx| {
+                    idx.all_nodes()
+                        .filter(|n| n.kind == NodeKind::File && !n.encrypted && !n.is_trashed())
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            if nodes.is_empty() {
+                state.set_info(
+                    "All files on the active drive are already encrypted (or drive is empty).",
+                );
+                return Task::none();
+            }
+            let items: Vec<CipherJobItem> = nodes
+                .iter()
+                .map(|n| CipherJobItem {
+                    drive_id: did.clone(),
+                    file_id: n.path.clone(),
+                    name: n.name.clone(),
+                    bytes: n.size,
+                    msg_ids: n.parts.iter().map(|p| p.msg_id).collect(),
+                    new_file_id: None,
+                    target_key_id: None,
+                    state: CipherItemState::Pending,
+                    error: None,
+                })
+                .collect();
+            let mut job = CipherJob::new(CipherJobKind::Rotate, Some(did.clone()), None, items);
+            let _ = job.save(&state.paths.data_dir);
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            state.cipher_cancel = Some(cancel_tx);
+            state.cipher_job = Some(job.clone());
+            let mut idx_clone = state
+                .indices
+                .get(&did)
+                .cloned()
+                .unwrap_or_else(|| IndexStore::new(&did));
+            let data_dir = state.paths.data_dir.clone();
+            let temp_dir = state.paths.temp_dir.clone();
+            Task::perform(
+                async move {
+                    let mut consecutive_errs = 0u32;
+                    let mut encrypted_ok = 0usize;
+                    let progress: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(|_, _| {});
+                    for (i, node) in nodes.iter().enumerate() {
+                        if *cancel_rx.borrow() {
+                            job.state = CipherJobState::Cancelled;
+                            let _ = job.save(&data_dir);
+                            return Err("Batch encryption cancelled.".into());
+                        }
+                        let tmp =
+                            temp_dir.join(format!("cipher-{}-{}", uuid::Uuid::new_v4(), node.name));
+                        let step = async {
+                            provider
+                                .download_file(node, &tmp, cancel_rx.clone(), progress.clone())
+                                .await?;
+                            let dir = parent_of(&node.path);
+                            provider
+                                .upload_file(
+                                    &tmp,
+                                    &dir,
+                                    &node.name,
+                                    true,
+                                    &mut idx_clone,
+                                    cancel_rx.clone(),
+                                    progress.clone(),
+                                )
+                                .await?;
+                            Ok::<_, telefiles_core::TeleFilesError>(())
+                        }
+                        .await;
+                        let _ = std::fs::remove_file(&tmp);
+                        match step {
+                            Ok(()) => {
+                                consecutive_errs = 0;
+                                encrypted_ok += 1;
+                                job.items[i].state = CipherItemState::Done;
+                                job.bytes_done = job.bytes_done.saturating_add(node.size);
+                            }
+                            Err(e) => {
+                                consecutive_errs += 1;
+                                job.items[i].state = CipherItemState::Error;
+                                job.items[i].error = Some(e.to_string());
+                                if consecutive_errs >= MAX_CONSECUTIVE_ERRORS {
+                                    job.state = CipherJobState::Error;
+                                    job.message = Some(format!(
+                                        "Stopped after {MAX_CONSECUTIVE_ERRORS} consecutive errors."
+                                    ));
+                                    let _ = job.save(&data_dir);
+                                    return Err(format!(
+                                        "Stopped after {MAX_CONSECUTIVE_ERRORS} consecutive errors ({encrypted_ok} encrypted)."
+                                    ));
+                                }
+                            }
+                        }
+                        let _ = job.save(&data_dir);
+                    }
+                    job.state = CipherJobState::Completed;
+                    job.finished_ms = Some(chrono::Utc::now().timestamp_millis());
+                    let _ = job.save(&data_dir);
+                    if let Ok(mut db) = telefiles_core::SqliteIndexCache::open(&data_dir) {
+                        let _ = db.replace_drive_nodes(&idx_clone);
+                    }
+                    Ok(format!("Encrypted {encrypted_ok} file(s) with TDE1."))
+                },
+                Message::BatchCipherDone,
+            )
+        }
+        Message::BatchCipherTogglePause => {
+            if let Some(ref mut job) = state.cipher_job {
+                job.state = if job.state == telefiles_core::cipher_job::CipherJobState::Paused {
+                    telefiles_core::cipher_job::CipherJobState::Running
+                } else {
+                    telefiles_core::cipher_job::CipherJobState::Paused
+                };
+                let _ = job.save(&state.paths.data_dir);
+            }
+            Task::none()
+        }
+        Message::BatchCipherCancel => {
+            if let Some(tx) = state.cipher_cancel.take() {
+                let _ = tx.send(true);
+            }
+            if let Some(ref mut job) = state.cipher_job {
+                job.state = telefiles_core::cipher_job::CipherJobState::Cancelled;
+                let _ = job.save(&state.paths.data_dir);
+            }
+            Task::none()
+        }
+        Message::BatchCipherDone(res) => {
+            state.cipher_cancel = None;
+            state.cipher_job = None;
+            match res {
+                Ok(msg) => {
+                    state.set_info(msg);
+                    let did = state.active_drive_id.clone();
+                    if let Ok(db) = telefiles_core::SqliteIndexCache::open(&state.paths.data_dir)
+                        && let Ok(fresh) = db.load_drive(&did)
+                    {
+                        state.indices.insert(did, fresh);
+                        state.rebuild_drive_entries();
+                    }
+                }
+                Err(e) => state.set_error(e),
+            }
+            Task::none()
+        }
 
         // ---------------- Settings ----------------
         Message::SetSettingsTab(t) => {
@@ -2077,6 +2836,7 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
         }
         Message::ClearThumbnails => {
             let res = clear_thumbnails(&state.paths.data_dir);
+            state.clear_thumb_memory();
             state.cache_stats = cache_stats(&state.paths.data_dir, &state.config.cache);
             state.set_info(format!(
                 "Deleted {} thumbnail(s) ({}).",

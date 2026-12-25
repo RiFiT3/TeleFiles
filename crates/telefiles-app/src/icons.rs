@@ -1,10 +1,10 @@
-use iced::widget::svg;
+use iced::widget::{image, svg};
 use iced::{Color, Length};
 
-pub const APP_LOGO_SVG: &[u8] = include_bytes!("../../../assets/icons/telefiles.svg");
+pub const APP_LOGO_PNG: &[u8] = include_bytes!("../../../assets/icons/telefiles-128.png");
 
-pub fn logo(size: f32) -> svg::Svg<'static> {
-    svg(svg::Handle::from_memory(APP_LOGO_SVG))
+pub fn logo(size: f32) -> image::Image<image::Handle> {
+    image(image::Handle::from_bytes(APP_LOGO_PNG))
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
 }

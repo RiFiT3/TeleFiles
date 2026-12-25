@@ -1,9 +1,10 @@
 use crate::icons;
 use crate::messages::Message;
-use crate::state::TeleFilesState;
+use crate::state::{TeleFilesState, format_duration_ms};
 use crate::theme::{self, Palette};
-use iced::widget::{button, column, container, row, rule, space, text};
-use iced::{Alignment, Element, Length};
+use crate::ui::browser::preview_tile_widget;
+use iced::widget::{button, column, container, row, rule, scrollable, space, text};
+use iced::{Alignment, Border, Element, Length};
 use telefiles_core::index::NodeKind;
 use telefiles_core::{format_bytes, format_timestamp_ms};
 
@@ -14,14 +15,14 @@ pub fn view(state: &TeleFilesState, p: Palette) -> Element<'_, Message> {
             column![
                 icons::file(34.0, p.text_muted),
                 text("Select a file or folder").size(14).color(p.text),
-                text("View metadata, encryption status, offline state, and quick actions here.")
+                text("View live thumbnails, text/document previews, encryption status, and quick actions here.")
                     .size(12)
                     .color(p.text_muted),
             ]
             .spacing(8)
             .align_x(Alignment::Center),
         )
-        .width(Length::Fixed(272.0))
+        .width(Length::Fixed(282.0))
         .height(Length::Fill)
         .center_y(Length::Fill)
         .padding(18)
@@ -42,17 +43,24 @@ pub fn view(state: &TeleFilesState, p: Palette) -> Element<'_, Message> {
         );
     } else {
         actions = actions.push(
+            button(text("Preview / Open").size(12).color(iced::Color::WHITE))
+                .width(Length::Fill)
+                .padding([7, 10])
+                .style(theme::primary_btn(p))
+                .on_press(Message::OpenPreview(node.clone())),
+        );
+        actions = actions.push(
             button(
                 row![
-                    icons::download(14.0, iced::Color::WHITE),
-                    text(t.download).size(12).color(iced::Color::WHITE)
+                    icons::download(14.0, p.accent),
+                    text(t.download).size(12).color(p.text)
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
             )
             .width(Length::Fill)
-            .padding([7, 10])
-            .style(theme::primary_btn(p))
+            .padding([6, 10])
+            .style(theme::secondary_btn(p))
             .on_press(Message::DownloadSelected(node.clone())),
         );
     }
@@ -74,6 +82,16 @@ pub fn view(state: &TeleFilesState, p: Palette) -> Element<'_, Message> {
                 .padding([6, 10])
                 .style(theme::secondary_btn(p))
                 .on_press(Message::OpenInVlc(node.clone())),
+        );
+    }
+
+    if node.kind == NodeKind::File && state.drives.len() > 1 {
+        actions = actions.push(
+            button(text("Copy to Drive…").size(12))
+                .width(Length::Fill)
+                .padding([6, 10])
+                .style(theme::secondary_btn(p))
+                .on_press(Message::OpenCopyToDrive(node.clone())),
         );
     }
 
@@ -144,53 +162,97 @@ pub fn view(state: &TeleFilesState, p: Palette) -> Element<'_, Message> {
             .into()
     };
 
-    let body = column![
+    let preview_box = button(preview_tile_widget(state, &node, 244.0, 146.0, p))
+        .padding(0)
+        .style(theme::nav_btn(p, false))
+        .on_press(if node.kind == NodeKind::Dir {
+            Message::OpenItem(node.clone())
+        } else {
+            Message::OpenPreview(node.clone())
+        });
+
+    let mut body = column![
         column![
-            icons::category_icon(node.category(), 44.0, p),
-            text(node.name.clone()).size(15).color(p.text),
+            preview_box,
+            text(node.name.clone()).size(14).color(p.text),
             enc_badge,
         ]
         .spacing(8)
         .align_x(Alignment::Center)
         .width(Length::Fill),
-        rule::horizontal(1),
-        meta_row("Path", &node.path, p),
-        meta_row(
-            t.size,
-            &if node.kind == NodeKind::Dir {
-                "Folder".into()
-            } else {
-                format_bytes(node.size)
-            },
-            p,
-        ),
-        meta_row(
-            "MIME",
-            &if node.mime.len() > 32 {
-                format!("{}…", node.mime.chars().take(28).collect::<String>())
-            } else {
-                node.mime.clone()
-            },
-            p,
-        ),
-        meta_row(t.modified, &format_timestamp_ms(node.mtime_ms), p),
-        if !node.parts.is_empty() {
-            meta_row("Parts", &format!("{} part(s)", node.parts.len()), p)
-        } else {
-            meta_row("Drive", &node.drive_id, p)
-        },
-        rule::horizontal(1),
-        actions,
-        space::vertical(),
     ]
     .spacing(10)
     .padding(16);
 
-    container(body)
-        .width(Length::Fixed(272.0))
-        .height(Length::Fill)
-        .style(theme::card_style(p))
-        .into()
+    if let Some((ref path, ref snippet)) = state.inspector_preview_text
+        && path == &node.path
+        && !snippet.trim().is_empty()
+    {
+        body = body.push(
+            container(
+                text(snippet.chars().take(280).collect::<String>())
+                    .size(10)
+                    .color(p.text_muted),
+            )
+            .padding(8)
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(p.surface_alt.into()),
+                border: Border {
+                    radius: 6.0.into(),
+                    color: p.border,
+                    width: 1.0,
+                },
+                ..Default::default()
+            }),
+        );
+    }
+
+    body = body.push(rule::horizontal(1));
+    body = body.push(meta_row("Path", &node.path, p));
+    body = body.push(meta_row(
+        t.size,
+        &if node.kind == NodeKind::Dir {
+            "Folder".into()
+        } else {
+            format_bytes(node.size)
+        },
+        p,
+    ));
+    if let (Some(w), Some(h)) = (node.width, node.height) {
+        body = body.push(meta_row("Size px", &format!("{w} × {h}"), p));
+    }
+    if let Some(dur) = node.duration_ms {
+        body = body.push(meta_row("Length", &format_duration_ms(dur), p));
+    }
+    body = body.push(meta_row(
+        "MIME",
+        &if node.mime.len() > 30 {
+            format!("{}…", node.mime.chars().take(26).collect::<String>())
+        } else {
+            node.mime.clone()
+        },
+        p,
+    ));
+    body = body.push(meta_row(t.modified, &format_timestamp_ms(node.mtime_ms), p));
+    body = body.push(if !node.parts.is_empty() {
+        meta_row("Parts", &format!("{} part(s)", node.parts.len()), p)
+    } else {
+        meta_row("Drive", &node.drive_id, p)
+    });
+    body = body.push(rule::horizontal(1));
+    body = body.push(actions);
+    body = body.push(space::vertical());
+
+    container(
+        scrollable(body)
+            .height(Length::Fill)
+            .style(theme::clean_scroll(p)),
+    )
+    .width(Length::Fixed(282.0))
+    .height(Length::Fill)
+    .style(theme::card_style(p))
+    .into()
 }
 
 fn meta_row(label: &str, value: &str, p: Palette) -> Element<'static, Message> {

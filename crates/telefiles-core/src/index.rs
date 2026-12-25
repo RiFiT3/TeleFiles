@@ -48,6 +48,14 @@ pub struct IndexNode {
     pub web_view_link: Option<String>,
     pub folder_id: Option<String>,
     pub parts: Vec<FilePartRef>,
+    #[serde(default)]
+    pub thumb_url: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
 }
 
 impl IndexNode {
@@ -74,6 +82,10 @@ impl IndexNode {
             web_view_link: None,
             folder_id: None,
             parts: Vec::new(),
+            thumb_url: None,
+            duration_ms: None,
+            width: None,
+            height: None,
         }
     }
 
@@ -103,6 +115,10 @@ impl IndexNode {
             web_view_link: None,
             folder_id: None,
             parts: Vec::new(),
+            thumb_url: None,
+            duration_ms: None,
+            width: None,
+            height: None,
         }
     }
 

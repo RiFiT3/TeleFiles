@@ -30,7 +30,7 @@ const API_BASE: &str = "https://www.googleapis.com/drive/v3";
 const UPLOAD_BASE: &str = "https://www.googleapis.com/upload/drive/v3";
 const OAUTH_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-const FILE_FIELDS: &str = "id,name,mimeType,size,parents,modifiedTime,createdTime,starred,trashed,webViewLink,shortcutDetails(targetId,targetMimeType)";
+const FILE_FIELDS: &str = "id,name,mimeType,size,parents,modifiedTime,createdTime,starred,trashed,webViewLink,thumbnailLink,videoMediaMetadata(width,height,durationMillis),imageMediaMetadata(width,height),shortcutDetails(targetId,targetMimeType)";
 const UPLOAD_CHUNK_BYTES: usize = 8 * 1024 * 1024; // 8 MiB (multiple of 256 KiB)
 const CACHE_VERSION: u32 = 2;
 
@@ -108,6 +108,14 @@ pub struct GDriveCachedItem {
     pub shortcut_target_id: Option<String>,
     #[serde(default)]
     pub shortcut_target_mime: Option<String>,
+    #[serde(default)]
+    pub thumb_url: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -421,6 +429,11 @@ impl GoogleDriveProvider {
         mask_identifier(&self.inner.lock().unwrap().auth.client_id)
     }
 
+    pub fn access_token_snapshot(&self) -> Option<String> {
+        let tok = self.inner.lock().unwrap().access_token.clone();
+        if tok.is_empty() { None } else { Some(tok) }
+    }
+
     fn persist_meta(&self, auth: &GDriveAuthMeta) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(auth)
             .map_err(|e| TeleFilesError::json("serializing gdrive-meta.json", e))?;
@@ -622,6 +635,23 @@ impl GoogleDriveProvider {
                 .unwrap_or(0)
         };
         let sc = val.get("shortcutDetails");
+        let vm = val.get("videoMediaMetadata");
+        let im = val.get("imageMediaMetadata");
+        let duration_ms = vm.and_then(|v| v.get("durationMillis")).and_then(|d| {
+            d.as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| d.as_u64())
+        });
+        let width = vm
+            .and_then(|v| v.get("width"))
+            .or_else(|| im.and_then(|i| i.get("width")))
+            .and_then(|n| n.as_u64())
+            .map(|n| n as u32);
+        let height = vm
+            .and_then(|v| v.get("height"))
+            .or_else(|| im.and_then(|i| i.get("height")))
+            .and_then(|n| n.as_u64())
+            .map(|n| n as u32);
         Some(GDriveCachedItem {
             id,
             name,
@@ -650,6 +680,13 @@ impl GoogleDriveProvider {
                 .and_then(|s| s.get("targetMimeType"))
                 .and_then(|v| v.as_str())
                 .map(String::from),
+            thumb_url: val
+                .get("thumbnailLink")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+            duration_ms,
+            width,
+            height,
         })
     }
 
@@ -749,6 +786,10 @@ impl GoogleDriveProvider {
                 };
                 node.favorite = item.starred;
                 node.web_view_link = item.web_view_link.clone();
+                node.thumb_url = item.thumb_url.clone();
+                node.duration_ms = item.duration_ms;
+                node.width = item.width;
+                node.height = item.height;
                 if is_google_native_doc(&item.mime_type) {
                     node.google_mime = Some(item.mime_type.clone());
                 } else {

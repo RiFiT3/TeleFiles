@@ -210,10 +210,93 @@ pub fn view(state: &TeleFilesState, p: Palette) -> Element<'_, Message> {
         .width(Length::Fill)
         .style(theme::card_style(p));
 
+    let batch_card = {
+        let mut bc = column![
+            text("Batch Encrypt Existing Files")
+                .size(14)
+                .color(p.text),
+            text("Re-uploads unencrypted files on the active drive with TDE1 using a resumable job queue (cifra-tarefas.json). Stops safely after 3 consecutive errors.")
+                .size(12)
+                .color(p.text_muted),
+        ]
+        .spacing(8);
+
+        if let Some(ref job) = state.cipher_job {
+            let total = job.items.len();
+            let done = job
+                .items
+                .iter()
+                .filter(|i| i.state == telefiles_core::cipher_job::CipherItemState::Done)
+                .count();
+            let failed = job
+                .items
+                .iter()
+                .filter(|i| i.state == telefiles_core::cipher_job::CipherItemState::Error)
+                .count();
+            let frac = if total > 0 {
+                done as f32 / total as f32
+            } else {
+                0.0
+            };
+            bc = bc.push(iced::widget::progress_bar(0.0..=1.0, frac));
+            bc = bc.push(
+                text(format!(
+                    "Status: {:?} · {done}/{total} processed ({failed} failed)",
+                    job.state
+                ))
+                .size(12)
+                .color(p.text),
+            );
+            bc = bc.push(
+                row![
+                    button(
+                        text(
+                            if job.state == telefiles_core::cipher_job::CipherJobState::Paused {
+                                "Resume"
+                            } else {
+                                "Pause"
+                            }
+                        )
+                        .size(12)
+                    )
+                    .padding([6, 12])
+                    .style(theme::secondary_btn(p))
+                    .on_press(Message::BatchCipherTogglePause),
+                    button(text("Cancel Job").size(12))
+                        .padding([6, 12])
+                        .style(theme::danger_btn(p))
+                        .on_press(Message::BatchCipherCancel),
+                ]
+                .spacing(8),
+            );
+        } else {
+            bc = bc.push(
+                button(
+                    text("Encrypt Unencrypted Files on Active Drive")
+                        .size(12)
+                        .color(iced::Color::WHITE),
+                )
+                .padding([6, 12])
+                .style(theme::primary_btn(p))
+                .on_press(Message::StartBatchEncrypt),
+            );
+        }
+        container(bc)
+            .padding(16)
+            .width(Length::Fill)
+            .style(theme::card_style(p))
+    };
+
     scrollable(
-        column![shared_card, drive_card, recovery_card, retired_card]
-            .spacing(12)
-            .padding(6),
+        column![
+            shared_card,
+            drive_card,
+            batch_card,
+            recovery_card,
+            retired_card
+        ]
+        .spacing(12)
+        .padding(6),
     )
     .height(Length::Fill)
     .style(theme::clean_scroll(p))

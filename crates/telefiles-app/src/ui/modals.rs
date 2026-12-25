@@ -1,11 +1,17 @@
 use crate::messages::{Message, ModalState};
-use crate::state::TeleFilesState;
+use crate::state::{TeleFilesState, ThumbHandle, format_duration_ms};
 use crate::theme::{self, Palette};
-use iced::widget::{button, column, container, row, scrollable, space, text, text_input};
-use iced::{Alignment, Color, Element, Length};
+use iced::widget::{
+    button, column, container, image, pick_list, row, rule, scrollable, space, svg, text,
+    text_input,
+};
+use iced::{Alignment, Border, Color, ContentFit, Element, Length};
+use telefiles_core::format_bytes;
 use telefiles_core::transfers::ConflictStrategy;
+use telefiles_platform::{ext_of, render_doc_badge_svg};
 
 pub fn view(state: &TeleFilesState, p: Palette) -> Option<Element<'_, Message>> {
+    let mut modal_width = 460.0;
     let dialog: Element<'_, Message> = match &state.modal {
         ModalState::None => return None,
         ModalState::NewFolder { name } => column![
@@ -138,25 +144,262 @@ pub fn view(state: &TeleFilesState, p: Palette) -> Option<Element<'_, Message>> 
         ]
         .spacing(12)
         .into(),
-        ModalState::SubtitleViewer { name, cue_count, preview_vtt } => column![
-            text(format!("Subtitles · {name} ({cue_count} cues)")).size(15).color(p.text),
-            scrollable(text(preview_vtt.clone()).size(11).color(p.text_muted))
-                .height(Length::Fixed(260.0))
-                .style(theme::clean_scroll(p)),
-            row![
-                space::horizontal(),
-                button(text("Close").size(12)).padding([6, 14]).style(theme::secondary_btn(p)).on_press(Message::ModalClose),
-            ],
-        ]
-        .spacing(12)
-        .into(),
+        ModalState::SubtitleViewer { name, cue_count, preview_vtt } => {
+            modal_width = 720.0;
+            column![
+                text(format!("Subtitles · {name} ({cue_count} cues)")).size(15).color(p.text),
+                scrollable(text(preview_vtt.clone()).size(11).color(p.text_muted))
+                    .height(Length::Fixed(340.0))
+                    .style(theme::clean_scroll(p)),
+                row![
+                    space::horizontal(),
+                    button(text("Close").size(12)).padding([6, 14]).style(theme::secondary_btn(p)).on_press(Message::ModalClose),
+                ],
+            ]
+            .spacing(12)
+            .into()
+        }
+        ModalState::MediaPreview {
+            node,
+            text_content,
+            editable,
+            dirty,
+            loading,
+            error,
+        } => {
+            modal_width = 860.0;
+            let mut meta_parts = vec![format_bytes(node.size)];
+            if let (Some(w), Some(h)) = (node.width, node.height) {
+                meta_parts.push(format!("{w}×{h}"));
+            }
+            if let Some(d) = node.duration_ms {
+                meta_parts.push(format_duration_ms(d));
+            }
+            if node.encrypted {
+                meta_parts.push("Encrypted (TDE1)".into());
+            }
+
+            let header = row![
+                column![
+                    text(node.name.clone()).size(16).color(p.text),
+                    text(meta_parts.join(" · ")).size(11).color(p.text_muted),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                button(text("◀ Prev").size(12))
+                    .padding([6, 10])
+                    .style(theme::secondary_btn(p))
+                    .on_press(Message::PreviewStep(-1)),
+                button(text("Next ▶").size(12))
+                    .padding([6, 10])
+                    .style(theme::secondary_btn(p))
+                    .on_press(Message::PreviewStep(1)),
+                button(text("Close").size(12))
+                    .padding([6, 12])
+                    .style(theme::secondary_btn(p))
+                    .on_press(Message::ModalClose),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            let stage: Element<'_, Message> = if let Some(txt) = text_content {
+                if *editable {
+                    column![
+                        text("Document / Subtitle Editor (saves back to drive when connected)")
+                            .size(11)
+                            .color(p.text_muted),
+                        scrollable(
+                            text_input("", txt)
+                                .on_input(Message::PreviewTextChanged)
+                                .padding(10)
+                                .size(12)
+                                .width(Length::Fill)
+                                .style(theme::input_style(p)),
+                        )
+                        .height(Length::Fixed(180.0))
+                        .style(theme::clean_scroll(p)),
+                        container(
+                            scrollable(text(txt.clone()).size(12).color(p.text))
+                                .height(Length::Fixed(210.0))
+                                .style(theme::clean_scroll(p)),
+                        )
+                        .padding(10)
+                        .width(Length::Fill)
+                        .style(move |_| container::Style {
+                            background: Some(p.surface_alt.into()),
+                            border: Border {
+                                radius: 8.0.into(),
+                                color: p.border,
+                                width: 1.0,
+                            },
+                            ..Default::default()
+                        }),
+                    ]
+                    .spacing(8)
+                    .into()
+                } else {
+                    container(
+                        scrollable(text(txt.clone()).size(12).color(p.text))
+                            .height(Length::Fixed(390.0))
+                            .style(theme::clean_scroll(p)),
+                    )
+                    .padding(14)
+                    .width(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(p.surface_alt.into()),
+                        border: Border {
+                            radius: 8.0.into(),
+                            color: p.border,
+                            width: 1.0,
+                        },
+                        ..Default::default()
+                    })
+                    .into()
+                }
+            } else if let Some(handle) = state.thumb_handle_for(node) {
+                let visual: Element<'_, Message> = match handle {
+                    ThumbHandle::Raster(h) => image(h.clone())
+                        .width(Length::Fill)
+                        .height(Length::Fixed(410.0))
+                        .content_fit(ContentFit::Contain)
+                        .into(),
+                    ThumbHandle::Svg(h) => svg(h.clone())
+                        .width(Length::Fill)
+                        .height(Length::Fixed(410.0))
+                        .content_fit(ContentFit::Contain)
+                        .into(),
+                };
+                container(visual)
+                    .width(Length::Fill)
+                    .height(Length::Fixed(420.0))
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(Color::from_rgb(0.05, 0.08, 0.13).into()),
+                        border: Border {
+                            radius: 10.0.into(),
+                            color: p.border,
+                            width: 1.0,
+                        },
+                        ..Default::default()
+                    })
+                    .into()
+            } else if *loading {
+                container(text("Loading preview…").size(14).color(p.text_muted))
+                    .width(Length::Fill)
+                    .height(Length::Fixed(360.0))
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill)
+                    .into()
+            } else if let Some(err) = error {
+                container(text(err.clone()).size(12).color(p.danger))
+                    .width(Length::Fill)
+                    .height(Length::Fixed(240.0))
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill)
+                    .into()
+            } else {
+                let badge = render_doc_badge_svg(&ext_of(&node.name));
+                container(
+                    svg(svg::Handle::from_memory(badge))
+                        .width(Length::Fixed(280.0))
+                        .height(Length::Fixed(220.0))
+                        .content_fit(ContentFit::Contain),
+                )
+                .width(Length::Fill)
+                .height(Length::Fixed(320.0))
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(p.surface_alt.into()),
+                    border: Border {
+                        radius: 8.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .into()
+            };
+
+            let mut footer = row![].spacing(8).align_y(Alignment::Center);
+            if node.mime.starts_with("video/") || node.mime.starts_with("audio/") {
+                footer = footer.push(
+                    button(text("Open in VLC").size(12))
+                        .padding([7, 12])
+                        .style(theme::secondary_btn(p))
+                        .on_press(Message::OpenInVlc(node.clone())),
+                );
+            }
+            footer = footer.push(space::horizontal());
+            if *editable {
+                footer = footer.push(if *dirty {
+                    button(text("Save Changes").size(12).color(Color::WHITE))
+                        .padding([7, 14])
+                        .style(theme::primary_btn(p))
+                        .on_press(Message::SavePreviewText)
+                } else {
+                    button(text("Saved").size(12))
+                        .padding([7, 14])
+                        .style(theme::secondary_btn(p))
+                });
+            }
+            footer = footer.push(
+                button(text("Download").size(12).color(Color::WHITE))
+                    .padding([7, 14])
+                    .style(theme::primary_btn(p))
+                    .on_press(Message::DownloadSelected(node.clone())),
+            );
+
+            column![header, rule::horizontal(1), stage, footer]
+                .spacing(12)
+                .into()
+        }
+        ModalState::CopyToDrive {
+            node,
+            target_drive_id,
+        } => {
+            let options: Vec<String> = state
+                .drives
+                .iter()
+                .filter(|d| d.descriptor.id != node.drive_id)
+                .map(|d| d.descriptor.id.clone())
+                .collect();
+            column![
+                text("Copy to Another Drive").size(16).color(p.text),
+                text(format!(
+                    "Copy \"{}\" from {} to:",
+                    node.name, node.drive_id
+                ))
+                .size(12)
+                .color(p.text_muted),
+                pick_list(
+                    options,
+                    Some(target_drive_id.clone()),
+                    Message::CopyTargetChanged
+                ),
+                row![
+                    space::horizontal(),
+                    button(text("Cancel").size(12))
+                        .padding([7, 14])
+                        .style(theme::secondary_btn(p))
+                        .on_press(Message::ModalClose),
+                    button(text("Copy File").size(12).color(Color::WHITE))
+                        .padding([7, 14])
+                        .style(theme::primary_btn(p))
+                        .on_press(Message::ConfirmCopyToDrive),
+                ]
+                .spacing(8),
+            ]
+            .spacing(12)
+            .into()
+        }
     };
 
-    Some(
+    Some(iced::widget::opaque(
         container(
             container(dialog)
                 .padding(22)
-                .width(Length::Fixed(460.0))
+                .width(Length::Fixed(modal_width))
                 .style(theme::card_style(p)),
         )
         .width(Length::Fill)
@@ -164,11 +407,10 @@ pub fn view(state: &TeleFilesState, p: Palette) -> Option<Element<'_, Message>> 
         .center_x(Length::Fill)
         .center_y(Length::Fill)
         .style(|_| container::Style {
-            background: Some(Color::from_rgba(0.04, 0.07, 0.12, 0.55).into()),
+            background: Some(Color::from_rgba(0.04, 0.07, 0.12, 0.62).into()),
             ..Default::default()
-        })
-        .into(),
-    )
+        }),
+    ))
 }
 
 fn modal_buttons(confirm_label: &str, danger: bool, p: Palette) -> Element<'static, Message> {
