@@ -281,27 +281,38 @@ pub fn is_mounted(path: &Path) -> bool {
 
 #[cfg(target_os = "macos")]
 pub fn is_mounted(path: &Path) -> bool {
-    let target_s = path.to_string_lossy();
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let target_s = target.to_string_lossy();
+    let raw_s = path.to_string_lossy();
     Command::new("mount")
         .output()
         .ok()
         .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .any(|line| line.contains(&format!(" on {target_s} ")))
+            String::from_utf8_lossy(&o.stdout).lines().any(|line| {
+                line.contains(&format!(" on {target_s} "))
+                    || line.contains(&format!(" on {raw_s} "))
+            })
         })
         .unwrap_or(false)
 }
 
 #[cfg(target_os = "windows")]
 pub fn is_mounted(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     let s = path.to_string_lossy();
-    let root = if s.len() == 2 && s.ends_with(':') {
-        format!("{s}\\")
-    } else {
-        s.into_owned()
-    };
-    Path::new(&root).exists()
+    let b = s.as_bytes();
+    let is_drive_root = b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b.len() == 2 || (b.len() == 3 && (b[2] == b'\\' || b[2] == b'/')));
+    if is_drive_root {
+        let root = format!("{}:\\", b[0] as char);
+        return Path::new(&root).exists();
+    }
+    fs::symlink_metadata(path)
+        .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        .unwrap_or(false)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]

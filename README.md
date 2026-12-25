@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/RiFiT3/TeleFiles/releases"><img src="https://img.shields.io/github/v/release/RiFiT3/TeleFiles?include_prereleases&style=flat-square&color=1B6EF3" alt="Latest Release" /></a>
+  <a href="https://github.com/RiFiT3/TeleFiles/releases"><img src="https://img.shields.io/badge/release-v0.2.0-1B6EF3?style=flat-square" alt="Latest Release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey?style=flat-square" alt="Platforms" />
 </p>
