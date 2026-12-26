@@ -497,7 +497,7 @@ fn start_cpal_output(shared: Arc<PlayerShared>) -> Option<cpal::Stream> {
     let device = host.default_output_device()?;
     let config = cpal::StreamConfig {
         channels: 2,
-        sample_rate: cpal::SampleRate(48000),
+        sample_rate: 48000,
         buffer_size: cpal::BufferSize::Default,
     };
     let stream = device
