@@ -1,3 +1,4 @@
+use crate::icons;
 use crate::messages::{Message, ModalState};
 use crate::state::{TeleFilesState, ThumbHandle, format_duration_ms};
 use crate::theme::{self, Palette};
@@ -8,7 +9,7 @@ use iced::widget::{
 use iced::{Alignment, Border, Color, ContentFit, Element, Length};
 use telefiles_core::format_bytes;
 use telefiles_core::transfers::ConflictStrategy;
-use telefiles_platform::{CastKind, ext_of, render_doc_badge_svg};
+use telefiles_platform::{CastKind, ext_of};
 
 pub fn view(state: &TeleFilesState, p: Palette) -> Option<Element<'_, Message>> {
     let mut modal_width = 460.0;
@@ -287,12 +288,7 @@ pub fn view(state: &TeleFilesState, p: Palette) -> Option<Element<'_, Message>> 
                             .into(),
                     }
                 } else {
-                    let badge = render_doc_badge_svg(&ext_of(&node.name));
-                    svg(svg::Handle::from_memory(badge))
-                        .width(Length::Fixed(220.0))
-                        .height(Length::Fixed(180.0))
-                        .content_fit(ContentFit::Contain)
-                        .into()
+                    icons::doc_badge(&ext_of(&node.name), 220.0, 180.0).into()
                 };
 
                 let viewport: Element<'_, Message> = if let Some(sub_line) = sub_now {
@@ -499,15 +495,9 @@ pub fn view(state: &TeleFilesState, p: Palette) -> Option<Element<'_, Message>> 
                     .align_y(iced::alignment::Vertical::Center)
                     .into()
             } else {
-                let badge = render_doc_badge_svg(&ext_of(&node.name));
-                container(
-                    svg(svg::Handle::from_memory(badge))
-                        .width(Length::Fixed(280.0))
-                        .height(Length::Fixed(220.0))
-                        .content_fit(ContentFit::Contain),
-                )
-                .width(Length::Fill)
-                .height(Length::Fixed(320.0))
+                container(icons::doc_badge(&ext_of(&node.name), 280.0, 220.0))
+                    .width(Length::Fill)
+                    .height(Length::Fixed(320.0))
                 .align_x(iced::alignment::Horizontal::Center)
                 .align_y(iced::alignment::Vertical::Center)
                 .style(move |_| container::Style {

@@ -49,6 +49,30 @@ Description: Fast native Rust desktop client for Telegram-backed files and Googl
  offline files, and optional rclone system-drive mounting.
 EOF
 
+cat > "$PKG_DIR/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+fi
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || true
+fi
+EOF
+chmod 0755 "$PKG_DIR/DEBIAN/postinst"
+
+cat > "$PKG_DIR/DEBIAN/postrm" <<'EOF'
+#!/bin/sh
+set -e
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+fi
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || true
+fi
+EOF
+chmod 0755 "$PKG_DIR/DEBIAN/postrm"
+
 mkdir -p "$ROOT/target/debian"
 dpkg-deb --build "$PKG_DIR"
 echo "Built package: ${PKG_DIR}.deb"

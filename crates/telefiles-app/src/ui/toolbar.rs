@@ -2,7 +2,7 @@ use crate::icons;
 use crate::messages::{ActiveSection, Message};
 use crate::state::TeleFilesState;
 use crate::theme::{self, Palette};
-use iced::widget::{button, container, pick_list, row, space, text, text_input, tooltip};
+use iced::widget::{button, container, pick_list, row, space, text, text_input};
 use iced::{Alignment, Element, Length};
 use telefiles_core::config::{SortField, SortOrder, ViewMode};
 
@@ -69,13 +69,14 @@ pub fn view(state: &TeleFilesState, p: Palette) -> Element<'_, Message> {
             | ActiveSection::Trash
     );
 
+    let compact = state.window_live_width < 940.0;
     let mut controls = row![].spacing(6).align_y(Alignment::Center);
     if show_file_tools {
         let search = text_input(t.search_placeholder, &state.search_query)
             .on_input(Message::SearchChanged)
             .padding([5, 9])
             .size(12)
-            .width(Length::Fixed(165.0))
+            .width(Length::Fixed(if compact { 118.0 } else { 165.0 }))
             .style(theme::input_style(p));
         controls = controls.push(search);
 
@@ -113,13 +114,13 @@ pub fn view(state: &TeleFilesState, p: Palette) -> Element<'_, Message> {
         controls = controls.push(
             row![
                 view_toggle(
-                    t.details_view,
+                    if compact { "List" } else { t.details_view },
                     state.is_view_mode(ViewMode::Details),
                     Message::SetViewMode(ViewMode::Details),
                     p
                 ),
                 view_toggle(
-                    t.thumbnails_view,
+                    if compact { "Grid" } else { t.thumbnails_view },
                     state.is_view_mode(ViewMode::Thumbnails),
                     Message::SetViewMode(ViewMode::Thumbnails),
                     p
@@ -137,7 +138,13 @@ pub fn view(state: &TeleFilesState, p: Palette) -> Element<'_, Message> {
 
     let mut action_row = row![].spacing(6).align_y(Alignment::Center);
     if state.active_section == ActiveSection::Drive {
-        action_row = action_row.push(
+        let refresh_btn: Element<'_, Message> = if compact {
+            button(icons::refresh(14.0, p.text))
+                .padding([6, 8])
+                .style(theme::secondary_btn(p))
+                .on_press(Message::SyncCurrentDrive { full: false })
+                .into()
+        } else {
             button(
                 row![icons::refresh(13.0, p.text), text(t.refresh).size(12)]
                     .spacing(4)
@@ -145,9 +152,16 @@ pub fn view(state: &TeleFilesState, p: Palette) -> Element<'_, Message> {
             )
             .padding([5, 9])
             .style(theme::secondary_btn(p))
-            .on_press(Message::SyncCurrentDrive { full: false }),
-        );
-        action_row = action_row.push(
+            .on_press(Message::SyncCurrentDrive { full: false })
+            .into()
+        };
+        let mkdir_btn: Element<'_, Message> = if compact {
+            button(icons::folder_plus(14.0, p.text))
+                .padding([6, 8])
+                .style(theme::secondary_btn(p))
+                .on_press(Message::OpenNewFolderModal)
+                .into()
+        } else {
             button(
                 row![
                     icons::folder_plus(13.0, p.text),
@@ -158,9 +172,16 @@ pub fn view(state: &TeleFilesState, p: Palette) -> Element<'_, Message> {
             )
             .padding([5, 9])
             .style(theme::secondary_btn(p))
-            .on_press(Message::OpenNewFolderModal),
-        );
-        action_row = action_row.push(
+            .on_press(Message::OpenNewFolderModal)
+            .into()
+        };
+        let upload_btn: Element<'_, Message> = if compact {
+            button(icons::upload(14.0, iced::Color::WHITE))
+                .padding([6, 9])
+                .style(theme::primary_btn(p))
+                .on_press(Message::PickUploadFiles)
+                .into()
+        } else {
             button(
                 row![
                     icons::upload(13.0, iced::Color::WHITE),
@@ -171,20 +192,22 @@ pub fn view(state: &TeleFilesState, p: Palette) -> Element<'_, Message> {
             )
             .padding([5, 11])
             .style(theme::primary_btn(p))
-            .on_press(Message::PickUploadFiles),
-        );
+            .on_press(Message::PickUploadFiles)
+            .into()
+        };
+        action_row = action_row.push(refresh_btn);
+        action_row = action_row.push(mkdir_btn);
+        action_row = action_row.push(upload_btn);
     }
 
-    action_row = action_row.push(tooltip(
+    action_row = action_row.push(
         button(text(if p.is_dark { "Light" } else { "Dark" }).size(12))
             .padding([5, 9])
             .style(theme::secondary_btn(p))
             .on_press(Message::ToggleTheme),
-        "Switch light / dark theme",
-        tooltip::Position::Bottom,
-    ));
+    );
 
-    if show_file_tools {
+    if show_file_tools && !compact {
         action_row = action_row.push(
             button(
                 text(if state.config.show_inspector {

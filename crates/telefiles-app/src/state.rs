@@ -63,6 +63,14 @@ pub struct TeleFilesState {
     pub nav_history: Vec<(String, String)>,
     pub selected_path: Option<String>,
     pub search_query: String,
+    pub browser_scroll_y: f32,
+    pub browser_viewport_h: f32,
+    pub window_live_width: f32,
+    pub window_live_height: f32,
+    pub window_last_normal_size: (f32, f32),
+    pub window_last_normal_pos: Option<(f32, f32)>,
+    pub window_is_maximized: bool,
+    pub window_dirty_since: Option<Instant>,
     pub dragging_files: bool,
     pub loading_drives: HashMap<String, bool>,
 
@@ -248,6 +256,11 @@ impl TeleFilesState {
         let mount_driver_error = None;
         let autostart_enabled = is_autostart_enabled();
 
+        let init_win_w = config.window_width;
+        let init_win_h = config.window_height;
+        let init_win_pos = config.window_x.zip(config.window_y);
+        let init_win_max = config.window_maximized;
+
         let mut state = Self {
             paths,
             config,
@@ -266,6 +279,14 @@ impl TeleFilesState {
             nav_history: Vec::new(),
             selected_path: None,
             search_query: String::new(),
+            browser_scroll_y: 0.0,
+            browser_viewport_h: init_win_h.max(240.0),
+            window_live_width: init_win_w,
+            window_live_height: init_win_h,
+            window_last_normal_size: (init_win_w, init_win_h),
+            window_last_normal_pos: init_win_pos,
+            window_is_maximized: init_win_max,
+            window_dirty_since: None,
             dragging_files: false,
             loading_drives: HashMap::new(),
             modal: ModalState::None,
@@ -483,43 +504,36 @@ impl TeleFilesState {
         self.indices.get(&self.active_drive_id)
     }
 
-    pub fn visible_nodes(&self) -> Vec<IndexNode> {
-        let mut nodes: Vec<IndexNode> = match self.active_section {
+    pub fn visible_node_refs(&self) -> Vec<&IndexNode> {
+        let mut nodes: Vec<&IndexNode> = match self.active_section {
             ActiveSection::Drive => {
                 let Some(idx) = self.active_index() else {
                     return Vec::new();
                 };
                 if !self.search_query.trim().is_empty() {
                     idx.search(&self.search_query, 500)
-                        .into_iter()
-                        .cloned()
-                        .collect()
                 } else {
-                    idx.list(&self.current_path).into_iter().cloned().collect()
+                    idx.list(&self.current_path)
                 }
             }
             ActiveSection::Favorites => self
                 .indices
                 .values()
                 .flat_map(|idx| idx.list_favorites())
-                .cloned()
                 .collect(),
             ActiveSection::Offline => self
                 .indices
                 .iter()
                 .flat_map(|(did, idx)| {
-                    idx.all_nodes()
-                        .filter(|n| {
-                            n.path != "/" && !n.is_trashed() && self.offline.is_marked(did, &n.path)
-                        })
-                        .cloned()
+                    idx.all_nodes().filter(|n| {
+                        n.path != "/" && !n.is_trashed() && self.offline.is_marked(did, &n.path)
+                    })
                 })
                 .collect(),
             ActiveSection::Trash => self
                 .indices
                 .values()
                 .flat_map(|idx| idx.list_trashed())
-                .cloned()
                 .collect(),
             _ => Vec::new(),
         };
@@ -553,6 +567,10 @@ impl TeleFilesState {
             }
         });
         nodes
+    }
+
+    pub fn visible_nodes(&self) -> Vec<IndexNode> {
+        self.visible_node_refs().into_iter().cloned().collect()
     }
 
     pub fn selected_node(&self) -> Option<IndexNode> {

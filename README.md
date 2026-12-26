@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/RiFiT3/TeleFiles/releases"><img src="https://img.shields.io/badge/release-v0.2.0-1B6EF3?style=flat-square" alt="Latest Release" /></a>
+  <a href="https://github.com/RiFiT3/TeleFiles/releases"><img src="https://img.shields.io/badge/release-v0.2.1-1B6EF3?style=flat-square" alt="Latest Release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey?style=flat-square" alt="Platforms" />
 </p>
@@ -132,16 +132,16 @@ Download packages from **[Releases](https://github.com/RiFiT3/TeleFiles/releases
 
 - **Linux (Debian / Ubuntu):**
   ```bash
-  sudo apt install ./telefiles_0.2.0_amd64.deb
+  sudo apt install ./telefiles_0.2.1_amd64.deb
   ```
 - **Linux (Fedora / RHEL / openSUSE):**
   ```bash
-  sudo dnf install ./telefiles-0.2.0-1.x86_64.rpm
+  sudo dnf install ./telefiles-0.2.1-1.x86_64.rpm
   ```
-- **Linux (AppImage):** download `TeleFiles-0.2.0-x86_64.AppImage`, make it executable (`chmod +x`), and run it.
-- **Linux (Portable tarball):** extract `TeleFiles-0.2.0-linux-x86_64.tar.gz` and run `./telefiles`.
-- **macOS (Apple Silicon & Intel):** open `TeleFiles-0.2.0-macos-arm64.dmg` (M1–M4) or `TeleFiles-0.2.0-macos-x86_64.dmg` (Intel) and drag **TeleFiles** into Applications (ad-hoc signed by default — right-click → Open on first launch if Gatekeeper prompts).
-- **Windows 10/11 (x64):** run `TeleFiles-Setup-0.2.0.exe` or unzip `TeleFiles-0.2.0-windows-x64-portable.zip` (unsigned by default — click *More info → Run anyway* if SmartScreen prompts).
+- **Linux (AppImage):** download `TeleFiles-0.2.1-x86_64.AppImage`, make it executable (`chmod +x`), and run it.
+- **Linux (Portable tarball):** extract `TeleFiles-0.2.1-linux-x86_64.tar.gz` and run `./telefiles`.
+- **macOS (Apple Silicon & Intel):** open `TeleFiles-0.2.1-macos-arm64.dmg` (M1–M4) or `TeleFiles-0.2.1-macos-x86_64.dmg` (Intel) and drag **TeleFiles** into Applications (ad-hoc signed by default — right-click → Open on first launch if Gatekeeper prompts).
+- **Windows 10/11 (x64):** run `TeleFiles-Setup-0.2.1.exe` or unzip `TeleFiles-0.2.1-windows-x64-portable.zip` (unsigned by default — click *More info → Run anyway* if SmartScreen prompts).
 
 Optional recommended tools: `rclone` (or click **Download rclone** inside the app), `fuse3` / `macFUSE` / `WinFsp`, `ffmpeg`, and `vlc`.
 

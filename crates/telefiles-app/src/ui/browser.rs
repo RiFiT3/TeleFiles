@@ -9,12 +9,12 @@ use iced::{Alignment, Border, Color, ContentFit, Element, Length};
 use telefiles_core::config::ViewMode;
 use telefiles_core::index::{IndexNode, NodeKind};
 use telefiles_core::{format_bytes, format_timestamp_ms};
-use telefiles_platform::{ext_of, is_video_file, render_doc_badge_svg};
+use telefiles_platform::{ext_of, is_video_file};
 use telefiles_providers::ProviderState;
 
 pub fn view(state: &TeleFilesState, p: Palette) -> Element<'_, Message> {
     let t = state.config.language.strings();
-    let items = state.visible_nodes();
+    let items = state.visible_node_refs();
     let is_loading = state
         .loading_drives
         .get(&state.active_drive_id)
@@ -167,42 +167,85 @@ pub fn view(state: &TeleFilesState, p: Palette) -> Element<'_, Message> {
         .into()
 }
 
+const DETAILS_ROW_H: f32 = 44.0;
+const DETAILS_ROW_GAP: f32 = 2.0;
+const DETAILS_ROW_STRIDE: f32 = DETAILS_ROW_H + DETAILS_ROW_GAP;
+const SCROLL_OVERSCAN_ROWS: usize = 8;
+
+fn visible_row_window(total: usize, stride: f32, scroll_y: f32, viewport_h: f32) -> (usize, usize) {
+    if total == 0 {
+        return (0, 0);
+    }
+    let first_visible = (scroll_y.max(0.0) / stride).floor() as usize;
+    let visible_count = (viewport_h.max(120.0) / stride).ceil() as usize;
+    let start = first_visible.saturating_sub(SCROLL_OVERSCAN_ROWS);
+    let end = (first_visible + visible_count + SCROLL_OVERSCAN_ROWS).min(total);
+    (start.min(end), end)
+}
+
 fn details_view<'a>(
     state: &'a TeleFilesState,
-    items: &[IndexNode],
+    items: &[&'a IndexNode],
     p: Palette,
 ) -> Element<'a, Message> {
     let t = state.config.language.strings();
-    let header = container(
-        row![
-            text(t.name)
-                .size(12)
-                .color(p.text_muted)
-                .width(Length::FillPortion(5)),
+    let show_modified = state.window_live_width >= 900.0;
+    let show_kind = state.window_live_width >= 760.0;
+    let show_size = state.window_live_width >= 600.0;
+    let mut header_row = row![
+        text(t.name)
+            .size(12)
+            .color(p.text_muted)
+            .width(Length::Fill),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    if show_kind {
+        header_row = header_row.push(
             text(t.kind)
                 .size(12)
                 .color(p.text_muted)
-                .width(Length::Fixed(72.0)),
+                .width(Length::Fixed(64.0)),
+        );
+    }
+    if show_size {
+        header_row = header_row.push(
             text(t.size)
                 .size(12)
                 .color(p.text_muted)
-                .width(Length::Fixed(80.0)),
+                .width(Length::Fixed(72.0)),
+        );
+    }
+    if show_modified {
+        header_row = header_row.push(
             text(t.modified)
                 .size(12)
                 .color(p.text_muted)
                 .width(Length::Fixed(116.0)),
-            text("Actions")
-                .size(12)
-                .color(p.text_muted)
-                .width(Length::Fixed(122.0)),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-    )
-    .padding([10, 14]);
+        );
+    }
+    header_row = header_row.push(
+        text("Actions")
+            .size(12)
+            .color(p.text_muted)
+            .width(Length::Fixed(122.0)),
+    );
+    let header = container(header_row).padding([10, 14]);
 
-    let mut list = column![].spacing(2).padding([6, 8]);
-    for item in items {
+    let (start, end) = visible_row_window(
+        items.len(),
+        DETAILS_ROW_STRIDE,
+        state.browser_scroll_y,
+        state.browser_viewport_h,
+    );
+    let mut list = column![].spacing(DETAILS_ROW_GAP).padding([6, 8]);
+    if start > 0 {
+        let top_h = (start as f32 * DETAILS_ROW_STRIDE - DETAILS_ROW_GAP).max(0.0);
+        list = list.push(space::vertical().height(Length::Fixed(top_h)));
+    }
+    let show_sub_path =
+        state.active_section != ActiveSection::Drive || !state.search_query.trim().is_empty();
+    for item in &items[start..end] {
         let selected = state.selected_path.as_deref() == Some(item.path.as_str());
         let is_offline = state.offline.is_marked(&item.drive_id, &item.path);
 
@@ -263,9 +306,7 @@ fn details_view<'a>(
                 row![text(item.name.clone()).size(13).color(p.text), badges]
                     .spacing(5)
                     .align_y(Alignment::Center),
-                if state.active_section != ActiveSection::Drive
-                    || !state.search_query.trim().is_empty()
-                {
+                if show_sub_path {
                     text(item.path.clone()).size(10).color(p.text_muted)
                 } else {
                     text("").size(1)
@@ -275,7 +316,7 @@ fn details_view<'a>(
         ]
         .spacing(10)
         .align_y(Alignment::Center)
-        .width(Length::FillPortion(5));
+        .width(Length::Fill);
 
         let kind_label = short_kind_label(item);
 
@@ -290,11 +331,11 @@ fn details_view<'a>(
                 button(text(t.restore).size(11))
                     .padding([3, 7])
                     .style(theme::secondary_btn(p))
-                    .on_press(Message::RestoreItem(item.clone())),
+                    .on_press(Message::RestoreItem((*item).clone())),
                 button(text("Delete").size(11))
                     .padding([3, 7])
                     .style(theme::danger_btn(p))
-                    .on_press(Message::OpenPermanentDeleteConfirm(item.clone())),
+                    .on_press(Message::OpenPermanentDeleteConfirm((*item).clone())),
             ]
             .spacing(4)
             .width(Length::Fixed(122.0))
@@ -313,76 +354,92 @@ fn details_view<'a>(
                 button(star_icon)
                     .padding([3, 5])
                     .style(theme::nav_btn(p, false))
-                    .on_press(Message::ToggleFavorite(item.clone())),
+                    .on_press(Message::ToggleFavorite((*item).clone())),
                 button(icons::pin(
                     14.0,
                     if is_offline { p.success } else { p.text_muted }
                 ))
                 .padding([3, 5])
                 .style(theme::nav_btn(p, false))
-                .on_press(Message::ToggleOffline(item.clone())),
+                .on_press(Message::ToggleOffline((*item).clone())),
                 if item.kind == NodeKind::Dir {
                     button(text("Open").size(11))
                         .padding([3, 7])
                         .style(theme::secondary_btn(p))
-                        .on_press(Message::OpenItem(item.clone()))
+                        .on_press(Message::OpenItem((*item).clone()))
                 } else {
                     button(icons::download(14.0, p.accent))
                         .padding([3, 5])
                         .style(theme::nav_btn(p, false))
-                        .on_press(Message::DownloadSelected(item.clone()))
+                        .on_press(Message::DownloadSelected((*item).clone()))
                 },
                 button(icons::trash(14.0, p.danger))
                     .padding([3, 5])
                     .style(theme::nav_btn(p, false))
-                    .on_press(Message::OpenTrashConfirm(item.clone())),
+                    .on_press(Message::OpenTrashConfirm((*item).clone())),
             ]
             .spacing(2)
             .width(Length::Fixed(122.0))
             .into()
         };
 
-        let row_widget = button(
-            row![
-                name_cell,
+        let mut row_cells = row![name_cell].spacing(8).align_y(Alignment::Center);
+        if show_kind {
+            row_cells = row_cells.push(
                 text(kind_label)
                     .size(12)
                     .color(p.text_muted)
-                    .width(Length::Fixed(72.0)),
+                    .width(Length::Fixed(64.0)),
+            );
+        }
+        if show_size {
+            row_cells = row_cells.push(
                 text(size_label)
                     .size(12)
                     .color(p.text_muted)
-                    .width(Length::Fixed(80.0)),
+                    .width(Length::Fixed(72.0)),
+            );
+        }
+        if show_modified {
+            row_cells = row_cells.push(
                 text(format_timestamp_ms(item.mtime_ms))
                     .size(11)
                     .color(p.text_muted)
                     .width(Length::Fixed(116.0)),
-                actions,
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding([6, 10])
-        .style(theme::row_btn(p, selected))
-        .on_press(if selected {
-            if item.kind == NodeKind::Dir {
-                Message::OpenItem(item.clone())
+            );
+        }
+        row_cells = row_cells.push(actions);
+
+        let row_widget = button(row_cells)
+            .width(Length::Fill)
+            .height(Length::Fixed(DETAILS_ROW_H))
+            .padding([6, 10])
+            .style(theme::row_btn(p, selected))
+            .on_press(if selected {
+                if item.kind == NodeKind::Dir {
+                    Message::OpenItem((*item).clone())
+                } else {
+                    Message::OpenPreview((*item).clone())
+                }
             } else {
-                Message::OpenPreview(item.clone())
-            }
-        } else {
-            Message::SelectItem(Some(item.path.clone()))
-        });
+                Message::SelectItem(Some(item.path.clone()))
+            });
 
         list = list.push(row_widget);
+    }
+    if end < items.len() {
+        let rem = items.len() - end;
+        let bot_h = (rem as f32 * DETAILS_ROW_STRIDE - DETAILS_ROW_GAP).max(0.0);
+        list = list.push(space::vertical().height(Length::Fixed(bot_h)));
     }
 
     column![
         header,
         rule::horizontal(1),
         scrollable(list)
+            .id("browser-scroll")
             .height(Length::Fill)
+            .on_scroll(Message::BrowserScrolled)
             .style(theme::clean_scroll(p)),
     ]
     .into()
@@ -512,14 +569,7 @@ pub fn preview_tile_widget<'a>(
             ..Default::default()
         })
         .into(),
-        None => {
-            let badge_svg = render_doc_badge_svg(&ext_of(&item.name));
-            container(
-                svg(svg::Handle::from_memory(badge_svg))
-                    .width(Length::Fixed(w))
-                    .height(Length::Fixed(h))
-                    .content_fit(ContentFit::Contain),
-            )
+        None => container(icons::doc_badge(&ext_of(&item.name), w, h))
             .width(Length::Fixed(w))
             .height(Length::Fixed(h))
             .align_x(iced::alignment::Horizontal::Center)
@@ -534,8 +584,7 @@ pub fn preview_tile_widget<'a>(
                 },
                 ..Default::default()
             })
-            .into()
-        }
+            .into(),
     };
 
     // Overlays: video play button + duration pill, lock / offline badges
@@ -576,17 +625,12 @@ pub fn preview_tile_widget<'a>(
 
     // Center play circle on raster video thumbnails (matching Teldra's video grid)
     if is_video && has_raster {
-        const PLAY_BADGE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="38" height="38" viewBox="0 0 38 38"><circle cx="19" cy="19" r="17.5" fill="#0D1729" fill-opacity="0.72" stroke="#FFFFFF" stroke-opacity="0.80" stroke-width="1.5"/><polygon points="15,11 27,19 15,27" fill="#FFFFFF"/></svg>"##;
         overlay_col = overlay_col.push(
-            container(
-                svg(svg::Handle::from_memory(PLAY_BADGE_SVG))
-                    .width(Length::Fixed(38.0))
-                    .height(Length::Fixed(38.0)),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill),
+            container(icons::play_badge(38.0))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
         );
     } else {
         overlay_col = overlay_col.push(space::vertical());
@@ -622,7 +666,7 @@ pub fn preview_tile_widget<'a>(
 #[allow(clippy::too_many_arguments)]
 fn grid_view<'a>(
     state: &'a TeleFilesState,
-    items: &[IndexNode],
+    items: &[&'a IndexNode],
     card_w: f32,
     card_h: f32,
     thumb_w: f32,
@@ -630,23 +674,41 @@ fn grid_view<'a>(
     show_meta: bool,
     p: Palette,
 ) -> Element<'a, Message> {
-    let per_row = if show_meta {
-        if state.config.show_inspector {
-            3usize
-        } else {
-            4usize
-        }
-    } else if state.config.show_inspector {
-        4usize
+    const GRID_GAP: f32 = 12.0;
+    let sidebar_w = if state.window_live_width < 820.0 {
+        174.0
     } else {
-        6usize
+        238.0
     };
+    let inspector_w = if state.config.show_inspector && state.window_live_width >= 940.0 {
+        294.0
+    } else {
+        0.0
+    };
+    let avail_w = (state.window_live_width - sidebar_w - inspector_w - 64.0).max(card_w);
+    let per_row = ((avail_w + GRID_GAP) / (card_w + GRID_GAP))
+        .floor()
+        .clamp(1.0, 8.0) as usize;
     let max_name = if show_meta { 24 } else { 17 };
+    let total_rows = items.len().div_ceil(per_row);
+    let stride = card_h + GRID_GAP;
+    let (start_row, end_row) = visible_row_window(
+        total_rows,
+        stride,
+        state.browser_scroll_y,
+        state.browser_viewport_h,
+    );
 
-    let mut rows_col = column![].spacing(12).padding(14);
-    for chunk in items.chunks(per_row) {
-        let mut r = Row::new().spacing(12);
-        for item in chunk {
+    let mut rows_col = column![].spacing(GRID_GAP).padding(14);
+    if start_row > 0 {
+        let top_h = (start_row as f32 * stride - GRID_GAP).max(0.0);
+        rows_col = rows_col.push(space::vertical().height(Length::Fixed(top_h)));
+    }
+    for row_idx in start_row..end_row {
+        let from = row_idx * per_row;
+        let to = (from + per_row).min(items.len());
+        let mut r = Row::new().spacing(GRID_GAP);
+        for item in &items[from..to] {
             let selected = state.selected_path.as_deref() == Some(item.path.as_str());
             let sub_line = if item.kind == NodeKind::Dir {
                 "Folder".to_string()
@@ -677,9 +739,9 @@ fn grid_view<'a>(
             .style(theme::row_btn(p, selected))
             .on_press(if selected {
                 if item.kind == NodeKind::Dir {
-                    Message::OpenItem(item.clone())
+                    Message::OpenItem((*item).clone())
                 } else {
-                    Message::OpenPreview(item.clone())
+                    Message::OpenPreview((*item).clone())
                 }
             } else {
                 Message::SelectItem(Some(item.path.clone()))
@@ -688,8 +750,32 @@ fn grid_view<'a>(
         }
         rows_col = rows_col.push(r);
     }
+    if end_row < total_rows {
+        let rem = total_rows - end_row;
+        let bot_h = (rem as f32 * stride - GRID_GAP).max(0.0);
+        rows_col = rows_col.push(space::vertical().height(Length::Fixed(bot_h)));
+    }
     scrollable(rows_col)
+        .id("browser-scroll")
         .height(Length::Fill)
+        .on_scroll(Message::BrowserScrolled)
         .style(theme::clean_scroll(p))
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::visible_row_window;
+
+    #[test]
+    fn visible_row_window_clamps_and_applies_overscan() {
+        assert_eq!(visible_row_window(0, 46.0, 0.0, 600.0), (0, 0));
+        assert_eq!(visible_row_window(5, 46.0, 0.0, 600.0), (0, 5));
+        let (start, end) = visible_row_window(1000, 46.0, 4600.0, 460.0);
+        assert_eq!(start, 92);
+        assert_eq!(end, 118);
+        let (end_start, end_end) = visible_row_window(100, 46.0, 99999.0, 460.0);
+        assert!(end_start <= end_end);
+        assert_eq!(end_end, 100);
+    }
 }

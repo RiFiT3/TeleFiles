@@ -112,6 +112,9 @@ pub struct AppConfig {
     pub mounts: Vec<DriveMountConfig>,
     pub window_width: f32,
     pub window_height: f32,
+    pub window_x: Option<f32>,
+    pub window_y: Option<f32>,
+    pub window_maximized: bool,
     pub migrated_from_teldra: bool,
     /// Conservative background refresh interval in seconds (0 disables automatic polling).
     pub background_poll_secs: u64,
@@ -139,6 +142,9 @@ impl Default for AppConfig {
             mounts: Vec::new(),
             window_width: 1240.0,
             window_height: 780.0,
+            window_x: None,
+            window_y: None,
+            window_maximized: false,
             migrated_from_teldra: false,
             background_poll_secs: 60,
             external_vlc_path: String::new(),
@@ -195,8 +201,14 @@ impl AppConfig {
         self.cache = self.cache.normalized();
         self.rate = self.rate.normalized();
         self.proxy = self.proxy.clone().normalized();
-        self.window_width = self.window_width.clamp(860.0, 4096.0);
-        self.window_height = self.window_height.clamp(560.0, 2560.0);
+        self.window_width = self.window_width.clamp(560.0, 4096.0);
+        self.window_height = self.window_height.clamp(420.0, 2560.0);
+        self.window_x = self
+            .window_x
+            .filter(|v| v.is_finite() && *v > -4000.0 && *v < 8192.0);
+        self.window_y = self
+            .window_y
+            .filter(|v| v.is_finite() && *v > -4000.0 && *v < 8192.0);
         if self.background_poll_secs > 0 {
             self.background_poll_secs = self.background_poll_secs.clamp(15, 3600);
         }

@@ -141,6 +141,8 @@ pub enum Message {
     SelectItem(Option<String>),
     OpenItem(IndexNode),
     ToggleTheme,
+    BrowserScrolled(iced::widget::scrollable::Viewport),
+    WindowMaximizedChanged(bool),
 
     // File operations & previews
     OpenPreview(IndexNode),

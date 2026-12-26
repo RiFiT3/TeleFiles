@@ -95,9 +95,12 @@ pub fn view(state: &TeleFilesState, p: Palette) -> Element<'_, Message> {
                     .padding([1, 6])
                     .style(theme::nav_btn(p, false))
                     .on_press(Message::OpenNewTelegramDriveModal),
-                "Create new Telegram drive",
+                container(text("Create new Telegram drive").size(11).color(p.text))
+                    .padding([4, 8])
+                    .style(theme::tooltip_style(p)),
                 tooltip::Position::Right,
-            ),
+            )
+            .gap(6.0),
         ]
         .align_y(Alignment::Center)
     ]
@@ -293,8 +296,13 @@ pub fn view(state: &TeleFilesState, p: Palette) -> Element<'_, Message> {
     .spacing(12)
     .padding(14);
 
+    let sidebar_w = if state.window_live_width < 820.0 {
+        174.0
+    } else {
+        238.0
+    };
     container(body)
-        .width(Length::Fixed(238.0))
+        .width(Length::Fixed(sidebar_w))
         .height(Length::Fill)
         .style(theme::sidebar_style(p))
         .into()

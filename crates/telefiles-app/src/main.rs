@@ -83,6 +83,11 @@ fn main() -> iced::Result {
     };
     let win_w = config.window_width;
     let win_h = config.window_height;
+    let win_pos = match (config.window_x, config.window_y) {
+        (Some(x), Some(y)) => iced::window::Position::Specific(iced::Point::new(x, y)),
+        _ => iced::window::Position::Default,
+    };
+    let win_maximized = config.window_maximized;
     let bench_boot = std::env::args().any(|a| a == "--bench-boot");
 
     let app_icon = load_window_icon();
@@ -132,7 +137,9 @@ fn main() -> iced::Result {
     .subscription(subscription)
     .window(iced::window::Settings {
         size: Size::new(win_w, win_h),
-        min_size: Some(Size::new(860.0, 560.0)),
+        position: win_pos,
+        maximized: win_maximized,
+        min_size: Some(Size::new(560.0, 420.0)),
         icon: app_icon,
         ..Default::default()
     })
@@ -152,7 +159,11 @@ fn theme_of(state: &TeleFilesState) -> Theme {
 
 fn subscription(state: &TeleFilesState) -> Subscription<Message> {
     let mut subs = vec![iced::event::listen().map(Message::WindowEvent)];
-    if state.active_transfer_count() > 0 || state.is_converting() || state.cast_session.is_some() {
+    if state.active_transfer_count() > 0
+        || state.is_converting()
+        || state.cast_session.is_some()
+        || state.window_dirty_since.is_some()
+    {
         subs.push(iced::time::every(Duration::from_millis(300)).map(|_| Message::PeriodicTick));
     }
     if state.player.is_some() {
@@ -170,6 +181,14 @@ fn active_provider(state: &TeleFilesState, drive_id: &str) -> Option<Arc<dyn Sto
             .get(drive_id)
             .map(|p| p.clone() as Arc<dyn StorageProvider>)
     }
+}
+
+fn reset_browser_scroll(state: &mut TeleFilesState) -> Task<Message> {
+    state.browser_scroll_y = 0.0;
+    iced::widget::operation::scroll_to(
+        "browser-scroll",
+        iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
+    )
 }
 
 /// Schedules up to `MAX_CONCURRENT_THUMBS` visible file thumbnails at low priority.
@@ -660,6 +679,32 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
                         state.dragging_files = false;
                         return update(state, Message::FilesDropped(vec![path]));
                     }
+                    iced::window::Event::Resized(size) => {
+                        state.window_live_width = size.width;
+                        state.window_live_height = size.height;
+                        if size.width >= 560.0 && size.height >= 420.0 && !state.window_is_maximized
+                        {
+                            state.config.window_width = size.width;
+                            state.config.window_height = size.height;
+                            state.window_dirty_since = Some(Instant::now());
+                        }
+                        return iced::window::latest().and_then(|id| {
+                            iced::window::is_maximized(id).map(Message::WindowMaximizedChanged)
+                        });
+                    }
+                    iced::window::Event::Moved(pos) => {
+                        let sane = pos.x.is_finite()
+                            && pos.y.is_finite()
+                            && pos.x > -4000.0
+                            && pos.y > -4000.0
+                            && pos.x < 8192.0
+                            && pos.y < 8192.0;
+                        if sane && !state.window_is_maximized {
+                            state.config.window_x = Some(pos.x);
+                            state.config.window_y = Some(pos.y);
+                            state.window_dirty_since = Some(Instant::now());
+                        }
+                    }
                     iced::window::Event::CloseRequested => {
                         // Gracefully stop player, cast, conversions, OAuth listener, mounts, and Telegram.
                         state.stop_player();
@@ -687,10 +732,38 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
                         state.persist_queue();
                         let _ = state.history.save(&state.paths.data_dir);
                         let _ = state.offline.save(&state.paths.data_dir);
+                        if state.window_is_maximized {
+                            state.config.window_width = state.window_last_normal_size.0;
+                            state.config.window_height = state.window_last_normal_size.1;
+                            if let Some((nx, ny)) = state.window_last_normal_pos {
+                                state.config.window_x = Some(nx);
+                                state.config.window_y = Some(ny);
+                            }
+                        }
+                        state.window_dirty_since = None;
+                        let _ = state.config.save(&state.paths.data_dir);
                     }
                     _ => {}
                 }
             }
+            Task::none()
+        }
+        Message::WindowMaximizedChanged(max) => {
+            if max && !state.window_is_maximized {
+                state.config.window_width = state.window_last_normal_size.0;
+                state.config.window_height = state.window_last_normal_size.1;
+                if let Some((nx, ny)) = state.window_last_normal_pos {
+                    state.config.window_x = Some(nx);
+                    state.config.window_y = Some(ny);
+                }
+            } else if !max && state.window_live_width >= 560.0 && state.window_live_height >= 420.0
+            {
+                state.window_last_normal_size = (state.window_live_width, state.window_live_height);
+                state.window_last_normal_pos = state.config.window_x.zip(state.config.window_y);
+            }
+            state.window_is_maximized = max;
+            state.config.window_maximized = max;
+            state.window_dirty_since = Some(Instant::now());
             Task::none()
         }
         Message::DismissBanner => {
@@ -710,6 +783,12 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
             }
             if let Some(ref sess) = state.cast_session {
                 state.cast_status = Some(sess.snapshot());
+            }
+            if let Some(since) = state.window_dirty_since
+                && since.elapsed() >= Duration::from_millis(600)
+            {
+                state.window_dirty_since = None;
+                let _ = state.config.save(&state.paths.data_dir);
             }
             Task::none()
         }
@@ -810,13 +889,19 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
         }
 
         // ---------------- Navigation ----------------
+        Message::BrowserScrolled(vp) => {
+            state.browser_scroll_y = vp.absolute_offset().y.max(0.0);
+            state.browser_viewport_h = vp.bounds().height.max(120.0);
+            Task::none()
+        }
         Message::SelectSection(sec) => {
             state.active_section = sec;
+            let scroll_task = reset_browser_scroll(state);
             if sec == ActiveSection::Settings {
                 state.cache_stats = cache_stats(&state.paths.data_dir, &state.config.cache);
                 state.rclone_found = find_rclone_in(Some(&state.paths.data_dir));
                 state.mount_driver_error = mount_driver_status().err();
-                return Task::none();
+                return scroll_task;
             }
             if matches!(
                 sec,
@@ -826,11 +911,12 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
                     | ActiveSection::Trash
             ) {
                 state.bump_thumb_generation();
-                return schedule_visible_thumbnails(state);
+                return Task::batch([scroll_task, schedule_visible_thumbnails(state)]);
             }
-            Task::none()
+            scroll_task
         }
         Message::SelectDrive(did) => {
+            let mut scroll_task = Task::none();
             if state.active_drive_id != did || state.active_section != ActiveSection::Drive {
                 state
                     .nav_history
@@ -841,11 +927,13 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
                 state.inspector_preview_text = None;
                 state.active_section = ActiveSection::Drive;
                 state.bump_thumb_generation();
+                scroll_task = reset_browser_scroll(state);
             }
-            schedule_visible_thumbnails(state)
+            Task::batch([scroll_task, schedule_visible_thumbnails(state)])
         }
         Message::NavigateTo(path) => {
             let norm = normalize_path(&path);
+            let mut scroll_task = Task::none();
             if norm != state.current_path {
                 state
                     .nav_history
@@ -854,8 +942,9 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
                 state.selected_path = None;
                 state.inspector_preview_text = None;
                 state.bump_thumb_generation();
+                scroll_task = reset_browser_scroll(state);
             }
-            schedule_visible_thumbnails(state)
+            Task::batch([scroll_task, schedule_visible_thumbnails(state)])
         }
         Message::NavigateUp => {
             if state.current_path != "/" {
@@ -865,14 +954,16 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::NavigateBack => {
+            let mut scroll_task = Task::none();
             if let Some((did, path)) = state.nav_history.pop() {
                 state.active_drive_id = did;
                 state.current_path = path;
                 state.selected_path = None;
                 state.inspector_preview_text = None;
                 state.bump_thumb_generation();
+                scroll_task = reset_browser_scroll(state);
             }
-            schedule_visible_thumbnails(state)
+            Task::batch([scroll_task, schedule_visible_thumbnails(state)])
         }
         Message::ToggleInspector => {
             state.config.show_inspector = !state.config.show_inspector;
@@ -882,12 +973,15 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
         Message::SetViewMode(m) => {
             state.config.view_mode = m;
             state.save_config();
-            schedule_visible_thumbnails(state)
+            Task::batch([
+                reset_browser_scroll(state),
+                schedule_visible_thumbnails(state),
+            ])
         }
         Message::SetSortField(f) => {
             state.config.sort_field = f;
             state.save_config();
-            Task::none()
+            reset_browser_scroll(state)
         }
         Message::ToggleSortOrder => {
             state.config.sort_order = match state.config.sort_order {
@@ -895,11 +989,14 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
                 telefiles_core::SortOrder::Desc => telefiles_core::SortOrder::Asc,
             };
             state.save_config();
-            Task::none()
+            reset_browser_scroll(state)
         }
         Message::SearchChanged(q) => {
             state.search_query = q;
-            schedule_visible_thumbnails(state)
+            Task::batch([
+                reset_browser_scroll(state),
+                schedule_visible_thumbnails(state),
+            ])
         }
         Message::SelectItem(p) => {
             state.selected_path = p;
@@ -919,7 +1016,10 @@ fn update(state: &mut TeleFilesState, message: Message) -> Task<Message> {
                 state.selected_path = None;
                 state.inspector_preview_text = None;
                 state.bump_thumb_generation();
-                return schedule_visible_thumbnails(state);
+                return Task::batch([
+                    reset_browser_scroll(state),
+                    schedule_visible_thumbnails(state),
+                ]);
             }
             if is_subtitle_file(&node.name)
                 && let Some(local) = state.offline.valid_local_copy(
@@ -3791,7 +3891,7 @@ fn view(state: &TeleFilesState) -> Element<'_, Message> {
         | ActiveSection::Favorites
         | ActiveSection::Offline
         | ActiveSection::Trash => {
-            if state.config.show_inspector {
+            if state.config.show_inspector && state.window_live_width >= 940.0 {
                 row![ui::browser::view(state, p), ui::inspector::view(state, p)]
                     .spacing(12)
                     .height(Length::Fill)

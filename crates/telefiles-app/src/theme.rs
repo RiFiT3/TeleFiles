@@ -290,3 +290,21 @@ pub fn clean_scroll(p: Palette) -> impl Fn(&Theme, scrollable::Status) -> scroll
         },
     }
 }
+
+pub fn tooltip_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(p.surface.into()),
+        text_color: Some(p.text),
+        border: Border {
+            color: p.border,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, if p.is_dark { 0.35 } else { 0.12 }),
+            offset: iced::Vector::new(0.0, 2.0),
+            blur_radius: 6.0,
+        },
+        ..Default::default()
+    }
+}

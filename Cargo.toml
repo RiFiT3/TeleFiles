@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "MIT"
 authors = ["RiFiT3", "TeleFiles Contributors"]
@@ -67,7 +67,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 keyring = "4"
 
 # Native UI, audio & OS integration
-iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "svg", "image", "qr_code", "crisp", "x11", "wayland", "linux-theme-detection", "web-colors", "advanced"] }
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "tokio", "svg", "image", "qr_code", "crisp", "x11", "wayland", "linux-theme-detection", "web-colors", "advanced"] }
 cpal = "0.15"
 rfd = "0.18"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
